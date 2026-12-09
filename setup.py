@@ -40,6 +40,6 @@ setup(
     name='crawlsmith',
     packages=find_packages(include=['crawlsmith', 'crawlsmith.*']),
     url='https://github.com/juanmcristobal/crawlsmith',
-    version='0.4.0',
+    version='0.5.0',
     zip_safe=False,
 )
