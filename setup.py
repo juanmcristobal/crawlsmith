@@ -16,7 +16,7 @@ with open('requirements.txt') as f:
 setup(
     author="Juan Manuel Cristóbal Moreno",
     author_email='juanmcristobal@gmail.com',
-    python_requires='>=3.11.5',
+    python_requires='>=3.11.5,<3.15',
     classifiers=[
         'Intended Audience :: Developers',
         'Natural Language :: English',
@@ -25,7 +25,6 @@ setup(
         'Programming Language :: Python :: 3.12',
         'Programming Language :: Python :: 3.13',
         'Programming Language :: Python :: 3.14',
-        'Programming Language :: Python :: 3.15',
     ],
     description="Crawlsmith helps you craft reliable web crawlers in Python, combining page fetching, HTML parsing, link discovery, and content extraction into a simple and extensible toolkit.",
     entry_points={
@@ -41,6 +40,6 @@ setup(
     name='crawlsmith',
     packages=find_packages(include=['crawlsmith', 'crawlsmith.*']),
     url='https://github.com/juanmcristobal/crawlsmith',
-    version='0.3.0',
+    version='0.4.0',
     zip_safe=False,
 )

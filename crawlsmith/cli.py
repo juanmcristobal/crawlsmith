@@ -7,8 +7,11 @@ import json
 
 import click
 
-from crawlsmith.crawlsmith import (DEFAULT_READ_TIMEOUT_SECONDS,
-                                   MIN_CONTENT_LENGTH, CurlCffiScraper)
+from crawlsmith.crawlsmith import (
+    DEFAULT_READ_TIMEOUT_SECONDS,
+    MIN_CONTENT_LENGTH,
+    CurlCffiScraper,
+)
 
 
 @click.group()
@@ -20,7 +23,12 @@ def cli():
 @cli.command(name="fetch")
 @click.argument("url", required=False)
 @click.option("--proxy", multiple=True, help="Proxy URL. Can be passed multiple times.")
-@click.option("--impersonate", help="curl_cffi impersonation, e.g. chrome120")
+@click.option(
+    "--impersonate",
+    default="chrome",
+    show_default=True,
+    help="curl_cffi impersonation, e.g. chrome120",
+)
 @click.option(
     "--timeout",
     default=DEFAULT_READ_TIMEOUT_SECONDS,

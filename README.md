@@ -1,33 +1,25 @@
 ![Crawlsmith banner](banner.png)
 
-# CrawlSmith
+# Crawlsmith
 
-Crawlsmith is a Python scraping toolkit for fetching web pages with
-`curl_cffi`, extracting readable content, detecting common anti-bot
-interstitials, and returning structured metadata in a single result object.
-
-It is designed for Python developers who want a small, pragmatic interface for:
-
-- fetching HTML or XML content
-- converting HTML to Markdown via [`domdown`](https://github.com/juanmcristobal/domdown) — turns article-like web pages into clean, structured Markdown with frontmatter, image/table/code preservation, and article body extraction
-- rotating browser impersonation profiles
-- trying multiple proxies
-- classifying HTTP and network failures
-- extracting document, Open Graph, Twitter, and HTTP metadata
+Crawlsmith is a lightweight, async-first Python library for secure-by-default
+web fetching. It uses `curl_cffi` for Chrome impersonation without requiring
+an external browser, and returns page content, Markdown, and metadata.
 
 ## Features
 
-- Async-first Python API built around `CurlCffiScraper`
-- Structured `FetchResult` object with success state, content, Markdown, and metadata
-- Automatic browser fingerprint headers and `curl_cffi` impersonation support
-- Proxy rotation with early success and retry limits
-- Detection of common anti-bot challenge pages such as Cloudflare-style interstitials
-- Gzip payload handling for compressed responses and feeds
-- Built-in CLI for quick fetch, inspection, and debugging
+- Async-first `CurlCffiScraper` API and structured `FetchResult`
+- Chrome impersonation by default, provided by `curl_cffi` without an external
+  browser
+- SSRF protection enabled by default, including DNS pinning and redirect and
+  discovery validation
+- Bounded response downloads and decompression
+- Optional proxy rotation in compatibility mode
+- Markdown conversion and document, Open Graph, Twitter, and HTTP metadata
+- Detection and classification of common anti-bot interstitials
+- Command-line interface for fetching and inspecting pages
 
 ## Installation
-
-Install from PyPI:
 
 ```bash
 pip install crawlsmith
@@ -35,7 +27,10 @@ pip install crawlsmith
 
 Requirements:
 
-- Python 3.11.5+
+- Python `>=3.11.5,<3.15` (CI tests Python 3.11–3.14).
+- `click>=8.1`
+- `curl_cffi>=0.17.1`
+- `domdown>=0.3.11`
 
 ## Quick Start
 
@@ -49,373 +44,268 @@ async def main() -> None:
     scraper = CurlCffiScraper()
     result = await scraper.fetch("https://example.com")
 
-    if result.ok:
-        print(result.status)
-        print(result.content[:200])
-        print(result.markdown[:200])
-    else:
-        print(result.error_type, result.error)
-
-
-asyncio.run(main())
-```
-
-## Python Usage
-
-### Basic Fetch
-
-```python
-import asyncio
-
-from crawlsmith import CurlCffiScraper
-
-
-async def main() -> None:
-    scraper = CurlCffiScraper()
-    result = await scraper.fetch("https://example.com")
-
     if not result.ok:
-        raise RuntimeError(f"{result.error_type}: {result.error}")
-
-    print("Status:", result.status)
-    print("URL:", result.url)
-    print("Content length:", result.content_length)
-
-
-asyncio.run(main())
-```
-
-### Read HTML and Markdown
-
-When a request succeeds with HTTP `200`, Crawlsmith returns both the raw response
-body and a Markdown representation.
-
-```python
-import asyncio
-
-from crawlsmith import CurlCffiScraper
-
-
-async def main() -> None:
-    scraper = CurlCffiScraper()
-    result = await scraper.fetch("https://example.com")
-
-    if result.ok:
-        html = result.content
-        markdown = result.markdown
-        print(html[:300])
-        print(markdown[:300])
-
-
-asyncio.run(main())
-```
-
-### Access Structured Metadata
-
-Each result includes metadata extracted from the response body and headers.
-
-```python
-import asyncio
-
-from crawlsmith import CurlCffiScraper
-
-
-async def main() -> None:
-    scraper = CurlCffiScraper()
-    result = await scraper.fetch("https://example.com")
-
-    metadata = result.metadata or {}
-    document = metadata.get("document", {})
-    open_graph = metadata.get("open_graph", {})
-    twitter = metadata.get("twitter", {})
-    http = metadata.get("http", {})
-
-    print("Title:", document.get("title"))
-    print("Description:", document.get("description"))
-    print("Canonical URL:", document.get("canonical_url"))
-    print("OG Title:", open_graph.get("title"))
-    print("Twitter Card:", twitter.get("card"))
-    print("Final URL:", http.get("final_url"))
-
-
-asyncio.run(main())
-```
-
-### Use Proxies
-
-Pass a list of proxies. Crawlsmith will shuffle them, try up to three unique
-entries, and return as soon as one succeeds with enough content.
-
-```python
-import asyncio
-
-from crawlsmith import CurlCffiScraper
-
-
-async def main() -> None:
-    scraper = CurlCffiScraper(
-        proxies=[
-            "http://user:pass@proxy-1.example:8080",
-            "http://user:pass@proxy-2.example:8080",
-            "proxy-3.example:8080",
-        ],
-        min_content_length=2000,
-        secure=False,
-    )
-
-    result = await scraper.fetch("https://example.com")
-    print(result.ok, result.via_proxy, result.proxy_url)
-
-
-asyncio.run(main())
-```
-
-### Control Browser Impersonation
-
-You can force a specific `curl_cffi` impersonation profile instead of using the
-default randomized behavior.
-
-```python
-import asyncio
-
-from crawlsmith import CurlCffiScraper
-
-
-async def main() -> None:
-    scraper = CurlCffiScraper(impersonate="chrome120")
-    result = await scraper.fetch("https://example.com")
-    print(result.status, result.error_type)
-
-
-asyncio.run(main())
-```
-
-### Configure TLS and Timeouts
-
-```python
-import asyncio
-
-from crawlsmith import CurlCffiScraper
-
-
-async def main() -> None:
-    scraper = CurlCffiScraper(
-        verify=True,
-        connect_timeout=5,
-        read_timeout=20,
-    )
-    result = await scraper.fetch("https://example.com")
-    print(result.to_dict())
-
-
-asyncio.run(main())
-```
-
-Proxy use is incompatible with destination validation because the proxy may
-resolve the target hostname. Set `secure=False` explicitly when using proxies;
-this also permits private destinations and disables DNS pinning and SSRF checks.
-Streaming download limits, decompression limits, redirect limits, and timeouts
-remain active. To disable TLS verification in a controlled environment, also
-set `verify=False` and `secure=False`.
-
-### Security Notes
-
-Crawlsmith fetches redirects and, for JavaScript app shells, requests up to 20
-API URLs found in the page or its scripts. The default `secure=True` validates
-the initial URL, every redirect, and every discovered URL; it pins DNS to the
-validated address and blocks loopback, private, link-local, multicast, and
-reserved destinations. TLS verification is on by default. Crawlsmith also
-limits redirects (5), transferred bytes (10 MiB), decompressed bytes (50 MiB),
-and the total fetch time (the configured connect plus read timeout, 20 seconds
-by default, including SPA discovery).
-
-```python
-import asyncio
-
-from crawlsmith import CurlCffiScraper
-
-
-async def main() -> None:
-    result = await CurlCffiScraper().fetch("https://example.com")
-    print(result.ok, result.error_type, result.security_block_reason)
-
-
-asyncio.run(main())
-```
-
-`secure=False` is the explicit compatibility escape hatch for destinations
-that cannot be validated, such as private services or proxy-routed requests:
-
-```python
-scraper = CurlCffiScraper(proxies=["http://proxy.example:8080"], secure=False)
-```
-
-This disables SSRF address validation; environment proxies are honored and
-`verify=False` is accepted. Direct connections may still be pinned to the
-resolver's first answer, but that address is not classified and proxy
-connections may resolve the target remotely. Resource ceilings and manual
-redirect handling remain active. Credentials in URLs are therefore available
-only in this explicitly less restricted mode. Insecure mode still supports
-only HTTP and HTTPS. Brotli and Zstandard response encodings are rejected
-because their automatic decoder cannot provide the same bounded expansion
-guarantee.
-
-**Behavior change from 0.3.0:** the default is now secure. Requests to private
-or reserved addresses are blocked, and explicit/environment proxies or
-`verify=False` cannot be used unless `secure=False` is passed. The former
-unbounded compatibility transport is no longer selected implicitly.
-
-### Handle Errors Explicitly
-
-Failures are returned as structured results instead of raising request errors in
-normal operation.
-
-```python
-import asyncio
-
-from crawlsmith import CurlCffiScraper
-
-
-async def main() -> None:
-    scraper = CurlCffiScraper()
-    result = await scraper.fetch("https://example.com")
-
-    if result.ok:
-        print("Fetched successfully")
+        print(result.error_type, result.error)
         return
 
-    print("Error type:", result.error_type)
-    print("Error message:", result.error)
-    print("HTTP status:", result.status)
-    print("Blocked:", result.is_blocked)
+    print("Status:", result.status)
+    print("Final URL:", result.final_url)
+    print("Markdown:", (result.markdown or "")[:300])
+    print("Title:", (result.metadata or {}).get("document", {}).get("title"))
 
 
 asyncio.run(main())
 ```
 
-Common error types include:
+Ordinary request and response failures are returned as `FetchResult` values.
+Invalid or incompatible constructor options, such as combining `secure=True`
+with explicit proxies or `verify=False`, raise `ValueError`; an invalid type
+for `secure` raises `TypeError`.
 
-- `TIMEOUT`
-- `CONNECTION`
-- `SSL`
-- `INVALID_URL`
-- `BLOCKED`
-- `HTTP_403`
-- `HTTP_429`
-- `HTTP_4XX`
-- `HTTP_5XX`
-- `UNKNOWN`
+## Browser Impersonation
 
-### Serialize Results
-
-`FetchResult` can be converted directly into a plain dictionary for logging,
-storage, or JSON serialization.
+The default profile is the generic `chrome` alias. You can select a generic
+browser family, a concrete profile supported by your installed `curl_cffi`, or
+disable impersonation with `None`:
 
 ```python
-import asyncio
-import json
-
-from crawlsmith import CurlCffiScraper
-
-
-async def main() -> None:
-    scraper = CurlCffiScraper()
-    result = await scraper.fetch("https://example.com")
-    print(json.dumps(result.to_dict(), indent=2))
-
-
-asyncio.run(main())
+scraper = CurlCffiScraper()  # chrome
+firefox_scraper = CurlCffiScraper(impersonate="firefox")
+safari_scraper = CurlCffiScraper(impersonate="safari")
+specific_scraper = CurlCffiScraper(impersonate="chrome120")
+plain_scraper = CurlCffiScraper(impersonate=None)
 ```
 
-## CLI Usage
+`curl_cffi` also supports other generic targets, including Edge, Android
+Chrome, iOS Safari, Safari beta, and Tor. Available aliases and versioned
+profiles depend on the installed `curl_cffi` release; see its
+[impersonation target documentation](https://curl-cffi.readthedocs.io/en/stable/impersonate/targets.html).
+Crawlsmith does not maintain a browser-version catalog or generate its own
+fingerprints.
 
-The package installs a `crawlsmith` command for quick fetches from the terminal.
+The same selected profile is used for the initial request, redirects, and
+discovery requests. `None` skips browser impersonation and uses the ordinary
+`curl_cffi` request behavior.
 
-### Basic CLI Request
+## Proxies
+
+Secure mode (`secure=True`, the default) rejects explicitly configured proxies
+and ignores proxy environment variables. This keeps destination resolution
+and DNS pinning local to the validated request. To use proxies, opt into
+compatibility mode explicitly:
+
+```python
+async def fetch_with_proxy():
+    scraper = CurlCffiScraper(
+        proxies=["http://proxy.example:8080"],
+        secure=False,
+    )
+    return await scraper.fetch("https://example.com")
+```
+
+Compatibility mode honors environment proxies when no explicit proxy is
+selected. It delegates target name resolution to libcurl or the proxy and does
+not perform SSRF address validation or DNS pinning. Crawlsmith rotates through
+up to three unique explicit proxy entries and stops at the first successful
+response that meets `min_content_length` (HTTP 404 and 410 stop retries).
+
+`FetchResult.via_proxy` and `proxy_url` describe an explicitly selected proxy;
+they do not report an environment proxy.
+
+## Security and Resource Limits
+
+With `secure=True`, Crawlsmith accepts only HTTP and HTTPS URLs without URL
+credentials. It blocks loopback, private, link-local, multicast, unspecified,
+and reserved IP destinations, including IPv4-mapped IPv6 addresses. It
+validates the initial URL, each redirect, and URLs requested during supported
+JavaScript app-shell discovery, then pins DNS to the validated addresses for
+the connection. TLS certificate verification is enabled and cannot be disabled
+in this mode.
+
+The bounded transport applies these limits to each HTTP response, including
+redirect and discovery responses:
+
+- At most 10 MiB of transferred response-body bytes per response.
+- At most 50 MiB of decoded body bytes per response.
+- At most five redirects for a fetched URL.
+- One total deadline per fetch, including DNS lookup, connection, response
+  transfer, redirects, and app-shell discovery. The default is 20 seconds
+  (`connect_timeout=5` plus `read_timeout=15`).
+
+The byte limits are per response, not an aggregate budget across a page,
+redirects, or discovery requests. App-shell discovery also inspects at most
+three script responses and requests at most 20 distinct candidate API URLs;
+these requests share the fetch deadline and transport policy. Gzip and deflate
+are decoded incrementally. Brotli and Zstandard response encodings are
+rejected. Exceeding a byte limit does not return a successful partial result.
+
+`secure=False` is a compatibility mode for trusted private services and proxy
+use. It disables destination validation and DNS pinning, but retains HTTP/HTTPS
+scheme restrictions, manual redirect handling, response limits, and the total
+deadline. It allows URL credentials and permits `verify=False`; TLS
+verification remains enabled unless explicitly disabled. Do not use this mode
+for untrusted URLs.
+
+These controls reduce SSRF risk; they are not a guarantee against every network
+or resolver configuration. They do not replace outbound network controls, and
+they do not bound all CPU or memory used by HTML parsing, Markdown conversion,
+or metadata extraction.
+
+## Errors
+
+Common `error_type` values include:
+
+- `TIMEOUT`, `CONNECTION`, `SSL`, and `INVALID_URL` for request failures.
+- `SECURITY` when Crawlsmith's transport policy blocks a request, redirect, or
+  response. `security_block_reason` provides a machine-readable reason, such
+  as `PRIVATE_NETWORK`, `PROXY_NOT_ALLOWED`, or `RESPONSE_TOO_LARGE`.
+- `BLOCKED` when the response classifier identifies a blocked or anti-bot
+  response (including HTTP 403 and 429). In this case `is_blocked` is true.
+  This classifies a received response; it is distinct from a `SECURITY` policy
+  block.
+- `HTTP_4XX` and `HTTP_5XX` for other HTTP status failures, and `UNKNOWN` for
+  otherwise unclassified failures. The response classifier treats HTTP 403
+  and 429 as `BLOCKED`.
+
+## CLI
+
+Fetch a page; the command prints the result as JSON:
 
 ```bash
 crawlsmith fetch https://example.com
 ```
 
-The CLI prints a JSON-serialized `FetchResult` to stdout.
-
-### Print the Response Body
-
-```bash
-crawlsmith fetch --url https://example.com --print-content
-```
-
-### Print Markdown Version
+Print Markdown or select a concrete impersonation profile:
 
 ```bash
 crawlsmith fetch --url https://example.com --print-markdown
-```
-
-The Markdown output includes YAML frontmatter with metadata (title, author, tags, etc.) followed by clean, readable content.
-
-
-### Use One or More Proxies
-
-```bash
-crawlsmith fetch --url https://example.com \
-  --proxy http://user:pass@proxy-1.example:8080 \
-  --proxy http://user:pass@proxy-2.example:8080 \
-  --min-content-length 2000 \
-  --insecure-transport
-```
-
-### Force an Impersonation Profile
-
-```bash
 crawlsmith fetch --url https://example.com --impersonate chrome120
 ```
 
-### Change Timeout or Disable TLS Verification
+Print the response body or use a proxy. Proxy use requires explicitly opting
+out of secure transport:
 
 ```bash
-crawlsmith fetch --url https://example.com --timeout 20
+crawlsmith fetch --url https://example.com --print-content
+crawlsmith fetch --url https://example.com \
+  --proxy http://proxy.example:8080 \
+  --insecure-transport
 ```
+
+The CLI uses `chrome` by default. `--insecure` disables TLS verification and is
+incompatible with secure transport by itself. To use it, explicitly disable
+transport protection as well:
 
 ```bash
-crawlsmith fetch --url https://example.com --insecure
+crawlsmith fetch --url https://example.com --insecure --insecure-transport
 ```
 
-`--insecure` disables TLS verification and is rejected with the default secure
-transport. Pair it with `--insecure-transport` only when intentionally opting
-out of SSRF protection. Proxy requests also require `--insecure-transport`.
+Proxy options also require `--insecure-transport`. The CLI's `--timeout` option
+sets `read_timeout`; the default `connect_timeout` remains five seconds.
 
-### CLI Exit Codes
-
-- `0` when the request succeeds
-- `1` when the request fails
-
-### CLI Help
+Show command help:
 
 ```bash
 crawlsmith --help
 crawlsmith fetch --help
 ```
 
-## Result Model
+The fetch command exits with code `0` when the result succeeds and `1` when it
+returns an unsuccessful result.
 
-`FetchResult` exposes the following fields:
+## API Reference
 
-- `ok`: whether the request was considered successful
-- `url`: requested URL
-- `status`: HTTP status code when available
-- `content`: raw response text when successful
-- `markdown`: Markdown conversion of the response body when successful
-- `metadata`: extracted document and HTTP metadata
-- `error_type`: normalized error classification
-- `error`: human-readable error summary
-- `via_proxy`: whether the successful or failed attempt used a proxy
-- `proxy_url`: proxy used for the final attempt, if any
-- `content_length`: UTF-8 byte length of the extracted text
-- `is_blocked`: whether the response looks like an anti-bot interstitial
+### `CurlCffiScraper`
+
+```python
+from typing import Optional
 
 
-## Support & Connect
+class CurlCffiScraper:
+    def __init__(
+        self,
+        proxies: Optional[list[str]] = None,
+        impersonate: Optional[str] = "chrome",
+        verify: bool = True,
+        min_content_length: int = 5000,
+        connect_timeout: int = 5,
+        read_timeout: int = 15,
+        secure: bool = True,
+    ) -> None: ...
+```
 
-* ⭐ **Star the repo** if you found it useful
-* ☕ **Support me:** Say thanks by buying me a coffee! [https://buymeacoffee.com/juanmcristobal](https://buymeacoffee.com/juanmcristobal)
-* 💼 **Open to work:** [https://www.linkedin.com/in/jmcristobal/](https://www.linkedin.com/in/jmcristobal/)
+- `proxies`: optional proxy URLs, tried in shuffled order; requires
+  `secure=False`.
+- `impersonate`: a `curl_cffi` alias or supported concrete profile; defaults
+  to `chrome`. `None` disables impersonation.
+- `verify`: verify TLS certificates; defaults to `True`. `False` requires
+  `secure=False`.
+- `min_content_length`: minimum response-body length in bytes required for a
+  proxy attempt to count as successful; defaults to 5000.
+- `connect_timeout`: connection timeout in seconds; defaults to 5.
+- `read_timeout`: per-response read timeout and part of the total fetch
+  deadline; defaults to 15 seconds.
+- `secure`: enable destination validation, DNS pinning, and the secure-mode
+  proxy/TLS restrictions; defaults to `True`. `secure=False` opts out of SSRF
+  protection while retaining the transport resource limits.
+
+The total fetch deadline is `connect_timeout + read_timeout`. Constructor
+combinations that conflict with secure mode raise an exception; Crawlsmith does
+not silently change modes.
+
+### `FetchResult`
+
+`fetch(url)` returns a `FetchResult`. Its public fields are:
+
+| Field | Meaning |
+| --- | --- |
+| `ok` | Whether the fetch produced a successful result. |
+| `url` | URL supplied to `fetch`. |
+| `status` | HTTP status code, when a response was received. |
+| `content` | Decoded response text for a successful page fetch; otherwise usually `None`. |
+| `markdown` | Markdown converted from a successful HTML response; otherwise usually `None`. |
+| `metadata` | Extracted document, Open Graph, Twitter, and HTTP metadata when available. |
+| `error_type` | Normalized error category; `None` when no error was reported. |
+| `error` | Human-readable error summary; `None` when no error was reported. |
+| `via_proxy` | Whether this attempt used a proxy explicitly selected through `proxies`. Environment proxies are not reported here. |
+| `proxy_url` | Explicit proxy selected for the final attempt, if any. |
+| `content_length` | Byte length of the returned body after decompression. |
+| `markdown_length` | Character length of the returned Markdown text. |
+| `is_blocked` | Whether the response was classified as an anti-bot/access challenge. |
+| `requested_url` | Original URL passed to the transport. |
+| `final_url` | URL of the final response, when available. |
+| `mime_type` | Content-Type value from the final response, when available. |
+| `bytes_received` | Transferred response-body bytes reported by the transport; not decompressed bytes or an aggregate across discovery. It remains at its default in synthesized SPA discovery results. |
+| `redirect_count` | Number of redirects followed by the transport, when available. |
+| `redirect_chain` | URLs visited by the transport, in order, when available. |
+| `truncated` | Whether a response exceeded a configured byte limit and was stopped. Such a response is not a successful partial fetch. |
+| `security_block_reason` | Machine-readable reason when a security policy blocked the operation; otherwise `None`. |
+| `elapsed_ms` | Elapsed transport time in milliseconds, when available. |
+
+Use `result.to_dict()` to get a dictionary containing these fields.
+
+When a page is replaced with data from SPA discovery, transport-only fields
+such as `final_url`, `mime_type`, redirect details, and `elapsed_ms` may retain
+their default values; the discovered response URL is available in
+`metadata["http"]["final_url"]`.
+
+## Migration from 0.3.0
+
+- Python 3.10 is no longer supported; the minimum is Python 3.11.5.
+- Minimum dependencies are now `curl_cffi>=0.17.1` and `domdown>=0.3.11`
+  (`click>=8.1` remains required).
+- Impersonation now uses the generic `chrome` alias by default instead of
+  selecting profiles randomly. Explicit aliases and supported profiles remain
+  available.
+- Destination validation, DNS pinning, redirect validation, and response
+  limits are enabled by default. Private and reserved destinations are blocked.
+- Explicit proxies and `verify=False` cannot be combined with the default
+  secure mode; pass `secure=False` to opt into compatibility behavior.
+
+## Support
+
+- [Crawlsmith on GitHub](https://github.com/juanmcristobal/crawlsmith)
+- [Domdown on GitHub](https://github.com/juanmcristobal/domdown)
+- [curl_cffi documentation](https://curl-cffi.readthedocs.io/)
+- [Support the project](https://buymeacoffee.com/juanmcristobal)
+- [LinkedIn](https://www.linkedin.com/in/jmcristobal/)

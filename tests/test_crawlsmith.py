@@ -9,17 +9,24 @@ from click.testing import CliRunner
 
 import crawlsmith.crawlsmith as crawlsmith_module
 from crawlsmith import cli
+from crawlsmith.crawlsmith import (
+    ERROR_TYPE_BLOCKED,
+    ERROR_TYPE_HTTP_403,
+    ERROR_TYPE_HTTP_429,
+    BlockDetector,
+    CurlCffiScraper,
+    FetchResult,
+    _classify_exception,
+    _classify_status,
+    _convert_html_to_markdown,
+    _extract_response_text,
+    _header_map,
+    _is_gzip_payload,
+    _looks_like_spa_shell,
+    _looks_like_xml_document,
+    _normalize_github_blob_url,
+)
 from crawlsmith.security import _FetchPolicy, _SecureTransport
-from crawlsmith.crawlsmith import (ERROR_TYPE_BLOCKED, ERROR_TYPE_HTTP_403,
-                                   ERROR_TYPE_HTTP_429, BlockDetector,
-                                   CurlCffiScraper, FetchResult,
-                                   _classify_exception, _classify_status,
-                                   _convert_html_to_markdown,
-                                   _extract_response_text, _header_map,
-                                   _is_gzip_payload, _looks_like_spa_shell,
-                                   _looks_like_xml_document,
-                                   _normalize_github_blob_url,
-                                   generate_fingerprint)
 
 
 class DummyResponse:
@@ -46,7 +53,9 @@ def use_fake_transport(scraper, fake_get):
             self.body = getattr(response, "content", None)
             if self.body is None:
                 self.body = getattr(response, "text", "").encode("utf-8")
-            self.body = self.body.encode("utf-8") if isinstance(self.body, str) else self.body
+            self.body = (
+                self.body.encode("utf-8") if isinstance(self.body, str) else self.body
+            )
 
         async def aiter_content(self):
             if self.body:
@@ -65,6 +74,15 @@ def use_fake_transport(scraper, fake_get):
         resolver=resolve_fake_host,
         session_factory=lambda **kwargs: FakeSession(),
     )
+
+
+def test_impersonation_defaults_to_curl_chrome_alias_and_accepts_profiles():
+    assert CurlCffiScraper()._request.impersonate == "chrome"
+    assert CurlCffiScraper(impersonate="chrome")._request.impersonate == "chrome"
+    assert CurlCffiScraper(impersonate="chrome120")._request.impersonate == "chrome120"
+    assert CurlCffiScraper(impersonate="safari")._request.impersonate == "safari"
+    assert CurlCffiScraper(impersonate="firefox")._request.impersonate == "firefox"
+    assert CurlCffiScraper(impersonate=None)._request.impersonate is None
 
 
 def test_fetch_result_to_dict_preserves_fields():
@@ -302,10 +320,9 @@ def test_normalize_github_blob_url_maps_to_raw():
     )
 
 
-def test_helper_functions_cover_headers_gzip_xml_and_fingerprint():
+def test_helper_functions_cover_headers_gzip_and_xml():
     response = DummyResponse(headers={"Content-Type": "text/plain", "X-Test": 1})
     headers = _header_map(response)
-    fingerprint = generate_fingerprint()
 
     assert headers == {"content-type": "text/plain", "x-test": "1"}
     assert (
@@ -318,8 +335,6 @@ def test_helper_functions_cover_headers_gzip_xml_and_fingerprint():
     )
     assert _looks_like_xml_document("<?xml version='1.0'?><feed></feed>") is True
     assert _looks_like_xml_document("<html></html>") is False
-    assert fingerprint["http2"] is True
-    assert "User-Agent" in fingerprint["headers"]
 
 
 def test_extract_page_identifiers_and_api_normalization():
@@ -534,7 +549,6 @@ def test_discover_spa_data_handles_failures_and_returns_none(monkeypatch):
         scraper._request._discover_spa_data(
             page_url="https://example.com/page?id=ABC-123",
             html=HtmlResponse().text,
-            headers={"User-Agent": "ua"},
             proxy=None,
             proxy_url=None,
         )
@@ -615,7 +629,7 @@ def test_cli_help_renders():
 
     assert result.exit_code == 0
     assert "URL to fetch" in result.output
-    assert "URL to fetch" in result.output
+    assert "default: chrome" in result.output
 
 
 def test_cli_without_url_prints_help():
@@ -655,9 +669,11 @@ def test_cli_prints_json_and_optional_content(monkeypatch):
 
 
 def test_cli_returns_non_zero_for_failed_fetch(monkeypatch):
+    captured = {}
+
     class FakeScraper:
         def __init__(self, **kwargs):
-            self.kwargs = kwargs
+            captured.update(kwargs)
 
         async def fetch(self, url):
             return FetchResult(ok=False, url=url, error_type="CONNECTION", error="nope")
@@ -668,10 +684,12 @@ def test_cli_returns_non_zero_for_failed_fetch(monkeypatch):
     result = runner.invoke(cli.main, ["fetch", "https://example.com"])
 
     assert result.exit_code == 1
+    assert captured["impersonate"] == "chrome"
 
 
 def test_library_exports_public_api():
     from inspect import signature
+
     import crawlsmith
     from crawlsmith import CurlCffiScraper, FetchResult
 
@@ -680,6 +698,7 @@ def test_library_exports_public_api():
     assert crawlsmith.__all__ == ["CurlCffiScraper", "FetchResult"]
     assert not hasattr(crawlsmith, "FetchPolicy")
     assert not hasattr(crawlsmith, "SecureTransport")
+    assert signature(CurlCffiScraper).parameters["impersonate"].default == "chrome"
     assert list(signature(CurlCffiScraper).parameters) == [
         "proxies",
         "impersonate",
@@ -894,7 +913,9 @@ def test_extract_response_text_handles_multi_member_gzip():
     payload = gzip.compress(b"part one ") + gzip.compress(b"part two")
     response = DummyResponse(content=payload, headers={})
 
-    assert _extract_response_text(response, "https://example.com") == "part one part two"
+    assert (
+        _extract_response_text(response, "https://example.com") == "part one part two"
+    )
 
 
 def test_extract_response_text_refuses_gzip_bomb(monkeypatch):
@@ -945,7 +966,6 @@ def test_discover_spa_data_caps_candidate_requests(monkeypatch):
         scraper._request._discover_spa_data(
             page_url="https://example.com/page",
             html=html,
-            headers={},
             proxy=None,
             proxy_url=None,
         )

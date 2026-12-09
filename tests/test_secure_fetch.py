@@ -15,13 +15,8 @@ import zlib
 
 import pytest
 
-from crawlsmith import (
-    CurlCffiScraper,
-    FetchResult,
-)
+from crawlsmith import CurlCffiScraper, FetchResult
 from crawlsmith.security import (
-    _FetchPolicy,
-    _SecureTransport,
     SECURITY_BLOCK_BLOCKED_REDIRECT,
     SECURITY_BLOCK_DISALLOWED_SCHEME,
     SECURITY_BLOCK_LINK_LOCAL,
@@ -31,8 +26,10 @@ from crawlsmith.security import (
     SECURITY_BLOCK_RESPONSE_TOO_LARGE,
     SECURITY_BLOCK_TOO_MANY_REDIRECTS,
     SECURITY_BLOCK_UNSUPPORTED_CONTENT_ENCODING,
-    _SecureFetchOutcome,
     SECURITY_BLOCK_URL_CREDENTIALS,
+    _FetchPolicy,
+    _SecureFetchOutcome,
+    _SecureTransport,
     classify_ip_address,
     parse_target,
 )
@@ -54,9 +51,13 @@ def _bypass_environment_proxies(monkeypatch):
 class _Handler(http.server.BaseHTTPRequestHandler):
     routes: dict = {}
     hits: list = []
+    request_headers: list = []
 
     def do_GET(self):
         _Handler.hits.append(self.path)
+        _Handler.request_headers.append(
+            {key.lower(): value for key, value in self.headers.items()}
+        )
         route = self.routes.get(self.path)
         if route is None:
             self.send_response(404)
@@ -98,6 +99,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 def _start_server(routes):
     _Handler.routes = routes
     _Handler.hits = []
+    _Handler.request_headers = []
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -124,7 +126,9 @@ def make_resolver(mapping):
     return resolver
 
 
-def make_transport(mapping, policy, *, connect_timeout=5, read_timeout=15, secure=False):
+def make_transport(
+    mapping, policy, *, connect_timeout=5, read_timeout=15, secure=False
+):
     return _SecureTransport(
         policy,
         secure=secure,
@@ -282,9 +286,7 @@ def test_parse_target_canonicalizes_ipv6_and_idn_hosts():
 # Transport / end-to-end against loopback
 
 
-@pytest.mark.parametrize(
-    "code", [301, 302, 307, 308]
-)
+@pytest.mark.parametrize("code", [301, 302, 307, 308])
 def test_valid_download_and_redirect_codes(http_server, code):
     port, handler = http_server
     handler.routes = {
@@ -293,9 +295,7 @@ def test_valid_download_and_redirect_codes(http_server, code):
     }
     mapping = {TEST_HOST: ["127.0.0.1"]}
     scraper = build_scraper(mapping, loopback_policy())
-    result = run(
-        scraper.fetch(f"http://{TEST_HOST}:{port}/start")
-    )
+    result = run(scraper.fetch(f"http://{TEST_HOST}:{port}/start"))
     assert result.ok is True
     assert result.status == 200
     assert result.redirect_count == 1
@@ -304,6 +304,79 @@ def test_valid_download_and_redirect_codes(http_server, code):
     assert result.security_block_reason is None
     assert result.bytes_received > 0
     assert result.elapsed_ms is not None
+    assert len(handler.request_headers) == 2
+    assert all(
+        "Chrome/120." in headers["user-agent"] for headers in handler.request_headers
+    )
+
+
+@pytest.mark.parametrize("secure", [True, False])
+@pytest.mark.parametrize("profile", ["chrome", "chrome120", "safari", "firefox"])
+def test_real_curl_generates_matching_impersonation_headers(
+    http_server, monkeypatch, secure, profile
+):
+    port, handler = http_server
+    handler.routes = {"/": {"body": b"<html><body>ok</body></html>"}}
+    host = "pin.test" if secure else "127.0.0.1"
+    scraper = CurlCffiScraper(impersonate=profile, secure=secure, min_content_length=0)
+    if secure:
+        monkeypatch.setattr(
+            "crawlsmith.security.classify_ip_address", lambda address: None
+        )
+        scraper._request.secure_transport = _SecureTransport(
+            secure=True, resolver=make_resolver({host: ["127.0.0.1"]})
+        )
+
+    result = run(scraper.fetch(f"http://{host}:{port}/"))
+
+    assert result.ok is True
+    sent = handler.request_headers[0]
+    if profile.startswith("chrome"):
+        assert "Chrome/" in sent["user-agent"]
+        assert "sec-ch-ua" in sent
+    elif profile == "safari":
+        assert "Safari/" in sent["user-agent"]
+    else:
+        assert "Firefox/" in sent["user-agent"]
+    if profile == "chrome120":
+        assert "Chrome/120." in sent["user-agent"]
+
+
+def test_real_curl_impersonation_with_explicit_proxy(monkeypatch):
+    captured = []
+
+    class ProxyHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            captured.append({key.lower(): value for key, value in self.headers.items()})
+            body = b"<html><body>proxy response</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    proxy_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+    threading.Thread(target=proxy_server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("NO_PROXY", "")
+    monkeypatch.setenv("no_proxy", "")
+    try:
+        scraper = CurlCffiScraper(
+            proxies=[f"http://127.0.0.1:{proxy_server.server_address[1]}"],
+            secure=False,
+            impersonate="chrome120",
+            min_content_length=0,
+        )
+        result = run(scraper.fetch("http://origin.test/"))
+        assert result.ok is True
+        assert result.via_proxy is True
+        assert "Chrome/120." in captured[0]["user-agent"]
+        assert "sec-ch-ua" in captured[0]
+    finally:
+        proxy_server.shutdown()
+        proxy_server.server_close()
 
 
 def test_redirect_with_unsupported_scheme_is_blocked(http_server):
@@ -379,9 +452,7 @@ def test_secure_spa_discovery_reuses_transport_policy_for_secondary_urls():
     policy = _FetchPolicy(max_response_bytes=4096, max_decompressed_bytes=4096)
     validator = _SecureTransport(
         policy,
-        resolver=make_resolver(
-            {"public.test": ["8.8.8.8"], "evil.test": ["10.2.3.4"]}
-        ),
+        resolver=make_resolver({"public.test": ["8.8.8.8"], "evil.test": ["10.2.3.4"]}),
     )
     html = (
         '<html><body><div id="app"></div>'
@@ -426,7 +497,12 @@ def test_protocol_policy_cannot_enable_non_http_transports():
 
 
 def test_pin_dns_is_not_a_public_policy_option():
-    for unsupported in ("pin_dns", "validate_redirects", "trust_env", "allow_credentials_in_url"):
+    for unsupported in (
+        "pin_dns",
+        "validate_redirects",
+        "trust_env",
+        "allow_credentials_in_url",
+    ):
         with pytest.raises(TypeError, match=unsupported):
             _FetchPolicy(**{unsupported: False})
 
@@ -465,6 +541,7 @@ def test_dns_rebinding_pinned_to_first_resolution(http_server):
     )
     result = run(transport.fetch("http://public.test/"))
     from curl_cffi import CurlOpt
+
     assert result.ok is True
     assert calls == [("public.test", 80)]
     assert captured["curl_options"][CurlOpt.RESOLVE] == [
@@ -502,25 +579,19 @@ def test_ip_literal_is_classified_before_any_dns_lookup(address, reason):
 
 def test_url_with_credentials_blocked():
     transport = _SecureTransport(_FetchPolicy())
-    result = run(
-        transport.fetch(f"http://user:pass@{TEST_HOST}/")
-    )
+    result = run(transport.fetch(f"http://user:pass@{TEST_HOST}/"))
     assert result.security_block_reason == SECURITY_BLOCK_URL_CREDENTIALS
 
 
 def test_disallowed_protocol_blocked():
     transport = _SecureTransport(_FetchPolicy())
-    result = run(
-        transport.fetch("file:///etc/passwd")
-    )
+    result = run(transport.fetch("file:///etc/passwd"))
     assert result.security_block_reason == SECURITY_BLOCK_DISALLOWED_SCHEME
 
 
 def test_malformed_url_blocked():
     transport = make_transport({}, loopback_policy())
-    result = run(
-        transport.fetch("http:///nohost")
-    )
+    result = run(transport.fetch("http:///nohost"))
     assert result.security_block_reason == SECURITY_BLOCK_MALFORMED_URL
 
 
@@ -529,9 +600,7 @@ def test_insecure_mode_rejects_malformed_port_and_expired_deadline():
     malformed = run(transport.resolve_and_validate("http://example.com:99999/"))
     assert malformed.block_reason == SECURITY_BLOCK_MALFORMED_URL
 
-    expired = run(
-        transport.fetch("http://example.com/", deadline=time.monotonic() - 1)
-    )
+    expired = run(transport.fetch("http://example.com/", deadline=time.monotonic() - 1))
     assert expired.ok is False
     assert expired.error_type == "TIMEOUT"
 
@@ -540,9 +609,7 @@ def test_response_over_max_bytes_aborts(http_server):
     port, handler = http_server
     handler.routes = {"/big": {"body": b"x" * (300 * 1024)}}
     transport = make_transport({TEST_HOST: ["127.0.0.1"]}, loopback_policy())
-    result = run(
-        transport.fetch(f"http://{TEST_HOST}:{port}/big")
-    )
+    result = run(transport.fetch(f"http://{TEST_HOST}:{port}/big"))
     assert result.ok is False
     assert result.security_block_reason == SECURITY_BLOCK_RESPONSE_TOO_LARGE
     assert result.truncated is True
@@ -560,9 +627,7 @@ def test_content_length_over_max_rejected_without_reading(http_server):
         }
     }
     transport = make_transport({TEST_HOST: ["127.0.0.1"]}, loopback_policy())
-    result = run(
-        transport.fetch(f"http://{TEST_HOST}:{port}/declared")
-    )
+    result = run(transport.fetch(f"http://{TEST_HOST}:{port}/declared"))
     assert result.security_block_reason == SECURITY_BLOCK_RESPONSE_TOO_LARGE
 
 
@@ -586,9 +651,7 @@ def test_chunked_response_without_content_length(http_server):
     try:
         real_port = server.server_address[1]
         transport = make_transport({TEST_HOST: ["127.0.0.1"]}, loopback_policy())
-        result = run(
-            transport.fetch(f"http://{TEST_HOST}:{real_port}/chunked")
-        )
+        result = run(transport.fetch(f"http://{TEST_HOST}:{real_port}/chunked"))
         assert result.ok is True
         assert result.bytes_received == 10 * 1024
     finally:
@@ -619,7 +682,8 @@ def test_chunked_response_without_content_length_is_capped(http_server):
         port = server.server_address[1]
         policy = _FetchPolicy(max_response_bytes=4096)
         transport = _SecureTransport(
-            policy, secure=False,
+            policy,
+            secure=False,
             resolver=make_resolver({TEST_HOST: ["127.0.0.1"]}),
         )
         result = run(transport.fetch(f"http://{TEST_HOST}:{port}/chunked"))
@@ -667,7 +731,9 @@ def test_real_curl_request_timeout_closes_connection():
         )
         assert result.ok is False
         assert result.error_type == "TIMEOUT", (
-            result.error_message, result.status, result.elapsed_ms
+            result.error_message,
+            result.status,
+            result.elapsed_ms,
         )
         assert result.elapsed_ms < 500
         assert disconnected.wait(1)
@@ -817,9 +883,7 @@ def test_compressed_response_bounded(http_server):
     port, handler = http_server
     handler.routes = {"/gz": {"body": b"z" * 40_000, "gzip": True}}
     transport = make_transport({TEST_HOST: ["127.0.0.1"]}, loopback_policy())
-    result = run(
-        transport.fetch(f"http://{TEST_HOST}:{port}/gz")
-    )
+    result = run(transport.fetch(f"http://{TEST_HOST}:{port}/gz"))
     assert result.ok is True
     # Decoded stream is what curl exposes; ensure content is decompressed text.
     assert result.mime_type == "text/html"
@@ -895,7 +959,8 @@ def test_truncated_gzip_is_not_returned_as_success():
             pass
 
     transport = _SecureTransport(
-        _FetchPolicy(), secure=False,
+        _FetchPolicy(),
+        secure=False,
         resolver=make_resolver({TEST_HOST: ["127.0.0.1"]}),
         session_factory=lambda **kwargs: FakeSession(),
     )
@@ -978,9 +1043,7 @@ def test_total_timeout(http_server):
         connect_timeout=0.1,
         read_timeout=0.1,
     )
-    result = run(
-        transport.fetch(f"http://{TEST_HOST}:{port}/slow")
-    )
+    result = run(transport.fetch(f"http://{TEST_HOST}:{port}/slow"))
     assert result.ok is False
     assert result.status is None or result.ok is False
     scraper = build_scraper(
@@ -1021,7 +1084,10 @@ def test_total_timeout_includes_dns_resolution():
         return ["8.8.8.8"]
 
     transport = _SecureTransport(
-        _FetchPolicy(), connect_timeout=0.005, read_timeout=0.005, resolver=slow_resolver
+        _FetchPolicy(),
+        connect_timeout=0.005,
+        read_timeout=0.005,
+        resolver=slow_resolver,
     )
     result = run(transport.fetch("http://slow-dns.test/"))
     assert result.ok is False
@@ -1036,9 +1102,7 @@ def test_circular_redirects(http_server):
         "/b": {"redirect": f"http://{TEST_HOST}:{port}/a", "code": 302},
     }
     transport = make_transport({TEST_HOST: ["127.0.0.1"]}, loopback_policy())
-    result = run(
-        transport.fetch(f"http://{TEST_HOST}:{port}/a")
-    )
+    result = run(transport.fetch(f"http://{TEST_HOST}:{port}/a"))
     assert result.security_block_reason == SECURITY_BLOCK_TOO_MANY_REDIRECTS
 
 
@@ -1054,18 +1118,14 @@ def test_redirect_chain_over_limit(http_server):
     transport = make_transport(
         {TEST_HOST: ["127.0.0.1"]}, loopback_policy(max_redirects=3)
     )
-    result = run(
-        transport.fetch(f"http://{TEST_HOST}:{port}/hop0")
-    )
+    result = run(transport.fetch(f"http://{TEST_HOST}:{port}/hop0"))
     assert result.security_block_reason == SECURITY_BLOCK_TOO_MANY_REDIRECTS
 
 
 def test_proxy_requires_explicit_insecure_mode():
     with pytest.raises(ValueError, match="secure=False"):
         CurlCffiScraper(proxies=["http://proxy.example:8080"])
-    scraper = CurlCffiScraper(
-        proxies=["http://proxy.example:8080"], secure=False
-    )
+    scraper = CurlCffiScraper(proxies=["http://proxy.example:8080"], secure=False)
     assert scraper._request.secure_transport.secure is False
 
 
@@ -1221,9 +1281,19 @@ def test_existing_fetch_result_to_dict_unchanged():
     d = result.to_dict()
     assert d["ok"] is True and d["content"] == "payload"
     assert set(d) >= {
-        "ok", "url", "status", "content", "markdown", "metadata",
-        "error_type", "error", "via_proxy", "proxy_url", "content_length",
-        "markdown_length", "is_blocked",
+        "ok",
+        "url",
+        "status",
+        "content",
+        "markdown",
+        "metadata",
+        "error_type",
+        "error",
+        "via_proxy",
+        "proxy_url",
+        "content_length",
+        "markdown_length",
+        "is_blocked",
     }
 
 
@@ -1284,11 +1354,7 @@ def test_spa_discovery_reuses_parent_deadline():
     result = run(
         scraper._request._discover_spa_data(
             page_url="https://public.example/page",
-            html=(
-                '<script src="/one.js"></script>'
-                '<script src="/two.js"></script>'
-            ),
-            headers={},
+            html=('<script src="/one.js"></script>' '<script src="/two.js"></script>'),
             proxy=None,
             proxy_url=None,
             deadline=deadline,
@@ -1297,6 +1363,29 @@ def test_spa_discovery_reuses_parent_deadline():
     assert result is None
     assert len(deadlines) == 2
     assert deadlines == [deadline, deadline]
+
+
+@pytest.mark.parametrize("profile", ["chrome", "chrome120", "firefox", "safari", None])
+def test_spa_discovery_preserves_explicit_impersonation(profile):
+    profiles = []
+
+    class FakeTransport:
+        async def fetch(self, url, **kwargs):
+            profiles.append(kwargs["impersonate"])
+            return _SecureFetchOutcome(ok=False)
+
+    scraper = CurlCffiScraper(impersonate=profile, secure=False)
+    scraper._request.secure_transport = FakeTransport()
+    run(
+        scraper._request._discover_spa_data(
+            page_url="https://public.example/page",
+            html='<script src="/one.js"></script>',
+            proxy=None,
+            proxy_url=None,
+        )
+    )
+
+    assert profiles == [profile]
 
 
 def test_spa_discovery_skips_requests_after_parent_deadline():
@@ -1310,7 +1399,6 @@ def test_spa_discovery_skips_requests_after_parent_deadline():
         scraper._request._discover_spa_data(
             page_url="https://public.example/page",
             html='<script src="/one.js"></script>',
-            headers={},
             proxy=None,
             proxy_url=None,
             deadline=time.monotonic() - 1,
@@ -1368,9 +1456,7 @@ def test_dns_pin_is_installed_on_the_actual_curl_session():
 
     transport = _SecureTransport(
         _FetchPolicy(),
-        resolver=make_resolver(
-            {"public.test": ["8.8.8.8", "2606:4700::1111"]}
-        ),
+        resolver=make_resolver({"public.test": ["8.8.8.8", "2606:4700::1111"]}),
         session_factory=FakeSession,
     )
     result = run(transport.fetch("http://public.test/"))

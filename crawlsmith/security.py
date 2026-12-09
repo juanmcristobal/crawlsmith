@@ -104,9 +104,7 @@ def classify_ip_address(address: str) -> str | None:
     if addr.is_private:
         return SECURITY_BLOCK_PRIVATE_NETWORK
 
-    networks = (
-        _BLOCKED_V4_NETWORKS if addr.version == 4 else _BLOCKED_V6_NETWORKS
-    )
+    networks = _BLOCKED_V4_NETWORKS if addr.version == 4 else _BLOCKED_V6_NETWORKS
     for network in networks:
         if addr in network:
             return SECURITY_BLOCK_PRIVATE_NETWORK
@@ -125,6 +123,7 @@ class _Target:
     host: str
     port: int
     url: str
+
 
 def parse_target(url: str) -> _Target:
     """Parse a secure HTTP(S) destination; raise ``ValueError`` if invalid."""
@@ -330,12 +329,14 @@ class _SecureTransport:
     ) -> _SecureFetchOutcome:
         if self.secure and proxy:
             start = time.monotonic()
-            return self._blocked(_SecureFetchOutcome(),
-                                 SECURITY_BLOCK_PROXY_NOT_ALLOWED, start)
+            return self._blocked(
+                _SecureFetchOutcome(), SECURITY_BLOCK_PROXY_NOT_ALLOWED, start
+            )
         if self.secure and not verify:
             start = time.monotonic()
-            return self._blocked(_SecureFetchOutcome(),
-                                 SECURITY_BLOCK_TLS_VERIFY_REQUIRED, start)
+            return self._blocked(
+                _SecureFetchOutcome(), SECURITY_BLOCK_TLS_VERIFY_REQUIRED, start
+            )
         policy = self.policy
         started = time.monotonic()
         outcome = _SecureFetchOutcome()
@@ -349,8 +350,11 @@ class _SecureTransport:
         for _hop in range(policy.max_redirects + 1):
             if current_url in visited:
                 return self._blocked(
-                    outcome, SECURITY_BLOCK_TOO_MANY_REDIRECTS, started,
-                    redirect_chain=tuple(chain), redirect_count=len(chain),
+                    outcome,
+                    SECURITY_BLOCK_TOO_MANY_REDIRECTS,
+                    started,
+                    redirect_chain=tuple(chain),
+                    redirect_count=len(chain),
                 )
             visited.add(current_url)
             chain.append(current_url)
@@ -370,20 +374,27 @@ class _SecureTransport:
                 return self._finish(outcome, started)
             if decision.block_reason is not None:
                 reason = decision.block_reason
-                if chain and len(chain) > 1 and reason in {
-                    SECURITY_BLOCK_LOOPBACK,
-                    SECURITY_BLOCK_PRIVATE_NETWORK,
-                    SECURITY_BLOCK_LINK_LOCAL,
-                    SECURITY_BLOCK_RESERVED,
-                    SECURITY_BLOCK_MULTICAST,
-                    SECURITY_BLOCK_UNSPECIFIED,
-                    SECURITY_BLOCK_DISALLOWED_SCHEME,
-                    SECURITY_BLOCK_URL_CREDENTIALS,
-                    SECURITY_BLOCK_MALFORMED_URL,
-                }:
+                if (
+                    chain
+                    and len(chain) > 1
+                    and reason
+                    in {
+                        SECURITY_BLOCK_LOOPBACK,
+                        SECURITY_BLOCK_PRIVATE_NETWORK,
+                        SECURITY_BLOCK_LINK_LOCAL,
+                        SECURITY_BLOCK_RESERVED,
+                        SECURITY_BLOCK_MULTICAST,
+                        SECURITY_BLOCK_UNSPECIFIED,
+                        SECURITY_BLOCK_DISALLOWED_SCHEME,
+                        SECURITY_BLOCK_URL_CREDENTIALS,
+                        SECURITY_BLOCK_MALFORMED_URL,
+                    }
+                ):
                     reason = SECURITY_BLOCK_BLOCKED_REDIRECT
                 return self._blocked(
-                    outcome, reason, started,
+                    outcome,
+                    reason,
+                    started,
                     redirect_chain=tuple(chain[:-1]) or tuple(chain),
                     redirect_count=max(len(chain) - 1, 0),
                 )
@@ -427,7 +438,9 @@ class _SecureTransport:
                 outcome.redirect_chain = tuple(chain)
                 outcome.redirect_count = len(chain) - 1
                 outcome.ok = False
-                outcome.error_type, outcome.error_message = _classify_transport_exception(exc)
+                outcome.error_type, outcome.error_message = (
+                    _classify_transport_exception(exc)
+                )
                 outcome.elapsed_ms = int((time.monotonic() - started) * 1000)
                 return outcome
 
@@ -440,9 +453,7 @@ class _SecureTransport:
                 outcome.redirect_count = len(chain)
                 next_url = _resolve_redirect(decision.target.url, hop.location)
                 if next_url is None:
-                    return self._blocked(
-                        outcome, SECURITY_BLOCK_MALFORMED_URL, started
-                    )
+                    return self._blocked(outcome, SECURITY_BLOCK_MALFORMED_URL, started)
                 current_url = next_url
                 continue
 
@@ -474,8 +485,8 @@ class _SecureTransport:
         max_bytes: int,
         deadline: float,
     ) -> "_HopResult":
-        from curl_cffi.requests import AsyncSession
         from curl_cffi import CurlOpt
+        from curl_cffi.requests import AsyncSession
 
         if self.secure and proxy:
             raise _SecurityViolation(SECURITY_BLOCK_PROXY_NOT_ALLOWED)
@@ -531,9 +542,7 @@ class _SecureTransport:
                 raise _DeadlineExceeded()
             hop.status = int(getattr(response, "status_code", 0) or 0)
             raw_headers = getattr(response, "headers", {}) or {}
-            hop.headers = {
-                str(k).lower(): str(v) for k, v in dict(raw_headers).items()
-            }
+            hop.headers = {str(k).lower(): str(v) for k, v in dict(raw_headers).items()}
             hop.location = hop.headers.get("location")
             hop.is_redirect = hop.status in {301, 302, 303, 307, 308} and bool(
                 hop.location
@@ -569,7 +578,9 @@ class _SecureTransport:
                     raise _TooLarge(bytes_received=received - len(chunk))
                 if decoder:
                     decoder, decoded_parts = _bounded_decompress(
-                        decoder, encoding, chunk,
+                        decoder,
+                        encoding,
+                        chunk,
                         self.policy.max_decompressed_bytes - decoded_received,
                     )
                 else:
@@ -784,5 +795,3 @@ def _require_curl_capabilities() -> None:
             + ", ".join(missing)
             + ". Secure fetch requires curl_cffi >= 0.15."
         )
-
-
