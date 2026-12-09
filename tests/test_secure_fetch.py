@@ -607,6 +607,21 @@ def test_insecure_mode_rejects_malformed_port_and_expired_deadline():
     assert expired.error_type == "TIMEOUT"
 
 
+def test_secure_target_normalizes_idn_and_default_port():
+    target = parse_target("HTTPS://BÜCHER.example/path")
+    assert target.scheme == "https"
+    assert target.host == "xn--bcher-kva.example"
+    assert target.port == 443
+    assert target.url == "https://xn--bcher-kva.example/path"
+
+
+def test_ip_classifier_rejects_malformed_and_non_global_addresses():
+    from crawlsmith.security import SECURITY_BLOCK_MALFORMED_URL
+
+    assert classify_ip_address("not-an-ip") == SECURITY_BLOCK_MALFORMED_URL
+    assert classify_ip_address("0.0.0.0") is not None
+
+
 def test_response_over_max_bytes_aborts(http_server):
     port, handler = http_server
     handler.routes = {"/big": {"body": b"x" * (300 * 1024)}}
@@ -1062,6 +1077,65 @@ def test_unsupported_automatic_content_encoding_is_rejected():
     assert result.ok is False
     assert result.security_block_reason == SECURITY_BLOCK_UNSUPPORTED_CONTENT_ENCODING
     assert result.status == 200
+
+
+@pytest.mark.parametrize(
+    "code,expected",
+    [
+        (3, "INVALID_URL"),
+        (5, "DNS"),
+        (6, "DNS"),
+        (35, "SSL"),
+        (60, "SSL"),
+        (7, "UNKNOWN"),
+    ],
+)
+def test_transport_exception_codes_are_classified(code, expected):
+    from crawlsmith.security import _classify_transport_exception
+
+    error = Exception("curl error")
+    error.code = code
+    error_type, message = _classify_transport_exception(error)
+    assert error_type == expected
+    assert message
+
+
+def test_invalid_gzip_is_rejected_with_status_and_no_partial_content():
+    class FakeResponse:
+        status_code = 502
+        headers = {"Content-Encoding": "gzip"}
+
+        async def aiter_content(self):
+            yield b"not gzip data"
+
+    class FakeSession:
+        async def request(self, *args, **kwargs):
+            return FakeResponse()
+
+        async def aclose(self):
+            pass
+
+    transport = _SecureTransport(
+        _FetchPolicy(),
+        secure=False,
+        session_factory=lambda **kwargs: FakeSession(),
+    )
+    result = run(transport.fetch("http://127.0.0.1/"))
+    assert result.ok is False
+    assert result.status == 502
+    assert result.security_block_reason == "INVALID_CONTENT_ENCODING"
+    assert result.content == b""
+
+
+def test_multiple_gzip_members_are_decompressed():
+    from crawlsmith.security import _bounded_decompress, _content_decoder
+
+    payload = gzip.compress(b"first") + gzip.compress(b"second")
+    decoder, parts = _bounded_decompress(
+        _content_decoder("gzip"), "gzip", payload, remaining=100
+    )
+    assert decoder.eof
+    assert b"".join(parts) == b"firstsecond"
 
 
 def test_total_timeout(http_server):
