@@ -1,6 +1,12 @@
 # History
 
 
+## 0.5.2 (2026-12-09)
+
+* Improve transport and content-decoding test coverage so all tox environments,
+  including the 95% coverage gate, pass consistently
+
+
 ## 0.5.1 (2026-12-09)
 
 * Add derived `FetchResult.error_code` and include it in `to_dict()`

@@ -4,7 +4,7 @@ from crawlsmith.crawlsmith import CurlCffiScraper, FetchResult
 
 __author__ = "Juan Manuel Cristóbal Moreno"
 __email__ = "juanmcristobal"
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 __all__ = [
     "CurlCffiScraper",
