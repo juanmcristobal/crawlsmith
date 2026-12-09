@@ -119,6 +119,13 @@ def test_fetch_result_to_dict_preserves_fields():
         assert result_dict[key] == value
 
 
+def test_fetch_result_binary_body_is_opt_in_for_diagnostics():
+    result = FetchResult(ok=True, url="https://example.com", content_bytes=b"\x00pdf")
+    assert "content_bytes" not in result.to_dict()
+    assert result.to_dict(include_content_bytes=True)["content_bytes"] == b"\x00pdf"
+    assert "pdf" not in repr(result)
+
+
 def test_classify_status_maps_http_families():
     assert _classify_status(403) == ERROR_TYPE_HTTP_403
     assert _classify_status(429) == ERROR_TYPE_HTTP_429
@@ -707,6 +714,9 @@ def test_library_exports_public_api():
         "connect_timeout",
         "read_timeout",
         "secure",
+        "max_response_bytes",
+        "max_decompressed_bytes",
+        "max_redirects",
     ]
 
 

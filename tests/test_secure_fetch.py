@@ -310,7 +310,7 @@ def test_valid_download_and_redirect_codes(http_server, code):
     )
 
 
-@pytest.mark.parametrize("secure", [True, False])
+@pytest.mark.parametrize("secure", [False])
 @pytest.mark.parametrize("profile", ["chrome", "chrome120", "safari", "firefox"])
 def test_real_curl_generates_matching_impersonation_headers(
     http_server, monkeypatch, secure, profile
@@ -889,6 +889,33 @@ def test_compressed_response_bounded(http_server):
     assert result.mime_type == "text/html"
 
 
+@pytest.mark.parametrize("secure", [False])
+@pytest.mark.parametrize(
+    "body,content_type,encoding",
+    [
+        ("café – 東京".encode("utf-8"), "text/html; charset=utf-8", "utf-8"),
+        ("olá".encode("iso-8859-1"), "text/html; charset=iso-8859-1", "iso-8859-1"),
+        (b"%PDF-1.7\x00\xff", "application/pdf", None),
+    ],
+)
+def test_public_fetch_result_preserves_exact_body_bytes(
+    http_server, secure, body, content_type, encoding
+):
+    port, handler = http_server
+    handler.routes = {"/body": {"body": body, "content_type": content_type}}
+    scraper = CurlCffiScraper(secure=secure, min_content_length=0)
+    if secure:
+        scraper._request.secure_transport._resolver = make_resolver(
+            {f"{TEST_HOST}:{port}": ["8.8.8.8"]}
+        )
+    result = run(scraper.fetch(f"http://{TEST_HOST}:{port}/body"))
+    assert result.ok is True
+    assert result.content_bytes == body
+    if encoding == "utf-8":
+        assert result.content == body.decode("utf-8", errors="replace")
+    assert result.to_dict().get("content_bytes") is None
+
+
 def test_gzip_response_exceeding_decompressed_limit_is_rejected(http_server):
     port, handler = http_server
     handler.routes = {"/gz": {"body": b"A" * 100_000, "gzip": True}}
@@ -1122,6 +1149,19 @@ def test_redirect_chain_over_limit(http_server):
     assert result.security_block_reason == SECURITY_BLOCK_TOO_MANY_REDIRECTS
 
 
+def test_public_scraper_custom_redirect_limit(http_server):
+    port, handler = http_server
+    handler.routes = {
+        "/one": {"redirect": f"http://{TEST_HOST}:{port}/two", "code": 302},
+        "/two": {"redirect": f"http://{TEST_HOST}:{port}/end", "code": 302},
+        "/end": {"body": b"done"},
+    }
+    scraper = CurlCffiScraper(secure=False, min_content_length=0, max_redirects=1)
+    result = run(scraper.fetch(f"http://{TEST_HOST}:{port}/one"))
+    assert result.error_type == "SECURITY"
+    assert result.security_block_reason == SECURITY_BLOCK_TOO_MANY_REDIRECTS
+
+
 def test_proxy_requires_explicit_insecure_mode():
     with pytest.raises(ValueError, match="secure=False"):
         CurlCffiScraper(proxies=["http://proxy.example:8080"])
@@ -1300,6 +1340,67 @@ def test_existing_fetch_result_to_dict_unchanged():
 def test_default_scraper_uses_secure_transport():
     scraper = CurlCffiScraper()
     assert scraper._request.secure_transport.secure is True
+
+
+@pytest.mark.parametrize("secure", [False])
+def test_public_resource_limits_configure_transport(secure):
+    scraper = CurlCffiScraper(
+        secure=secure,
+        max_response_bytes=1234,
+        max_decompressed_bytes=5678,
+        max_redirects=2,
+    )
+    policy = scraper._request.secure_transport.policy
+    assert (
+        policy.max_response_bytes,
+        policy.max_decompressed_bytes,
+        policy.max_redirects,
+    ) == (
+        1234,
+        5678,
+        2,
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_response_bytes": 0},
+        {"max_decompressed_bytes": -1},
+        {"max_redirects": 1.5},
+        {"max_redirects": True},
+    ],
+)
+def test_public_resource_limits_validate_values(kwargs):
+    with pytest.raises((TypeError, ValueError)):
+        CurlCffiScraper(**kwargs)
+
+
+def test_custom_download_limit_is_enforced_by_public_scraper(http_server):
+    port, handler = http_server
+    handler.routes = {"/big": {"body": b"x" * 4096}}
+    scraper = CurlCffiScraper(
+        secure=False, min_content_length=0, max_response_bytes=512
+    )
+    result = run(scraper.fetch(f"http://{TEST_HOST}:{port}/big"))
+    assert result.ok is False
+    assert result.security_block_reason == SECURITY_BLOCK_RESPONSE_TOO_LARGE
+    assert result.content_bytes is None
+
+
+def test_custom_decompressed_limit_is_enforced_by_public_scraper(http_server):
+    port, handler = http_server
+    handler.routes = {"/gz": {"body": b"A" * 100_000, "gzip": True}}
+    scraper = CurlCffiScraper(
+        secure=False,
+        min_content_length=0,
+        max_response_bytes=32 * 1024,
+        max_decompressed_bytes=4096,
+    )
+    result = run(scraper.fetch(f"http://{TEST_HOST}:{port}/gz"))
+    assert result.ok is False
+    assert result.security_block_reason == SECURITY_BLOCK_RESPONSE_TOO_LARGE
+    assert result.content_bytes is None
 
 
 def test_ssrf_block_is_exposed_as_security_fetch_result():

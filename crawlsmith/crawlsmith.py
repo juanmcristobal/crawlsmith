@@ -11,7 +11,7 @@ import re
 import ssl
 import time
 import zlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from html import unescape
 from html.parser import HTMLParser
 from typing import Any, Optional, cast
@@ -83,6 +83,7 @@ class FetchResult:
     url: str
     status: int | None = None
     content: str | None = None
+    content_bytes: bytes | None = field(default=None, repr=False)
     markdown: str | None = None
     metadata: dict[str, Any] | None = None
     error_type: str | None = None
@@ -103,8 +104,12 @@ class FetchResult:
     security_block_reason: str | None = None
     elapsed_ms: int | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self, *, include_content_bytes: bool = False) -> dict[str, Any]:
+        """Return a JSON-friendly mapping; binary bodies are opt-in."""
+        result = asdict(self)
+        if not include_content_bytes:
+            result.pop("content_bytes", None)
+        return result
 
 
 class BlockDetector:
@@ -746,6 +751,7 @@ class _StealthRequest:
                 ok=True,
                 status=outcome.status,
                 content=text,
+                content_bytes=outcome.content,
                 markdown=markdown_text,
                 metadata=metadata,
                 markdown_length=len(markdown_text),
@@ -781,7 +787,9 @@ class _StealthRequest:
         seen: set[str] = set()
         candidate_urls: list[str] = []
 
-        async def _fetch_text(target_url: str) -> tuple[int, str, str | None] | None:
+        async def _fetch_text(
+            target_url: str,
+        ) -> tuple[int, str, str | None, bytes] | None:
             if self.secure_transport is None:
                 return None
             if deadline is not None and time.monotonic() >= deadline:
@@ -796,7 +804,7 @@ class _StealthRequest:
             if not outcome.ok or outcome.security_block_reason is not None:
                 return None
             text = outcome.content.decode("utf-8", errors="replace")
-            return outcome.status, text, outcome.final_url
+            return outcome.status, text, outcome.final_url, outcome.content
 
         for script_url in script_urls[:3]:
             if deadline is not None and time.monotonic() >= deadline:
@@ -804,7 +812,7 @@ class _StealthRequest:
             fetched = await _fetch_text(script_url)
             if not fetched:
                 continue
-            status, script_text, _ = fetched
+            status, script_text, _, _body_bytes = fetched
             if status != 200 or not script_text:
                 continue
             candidate_urls.extend(_extract_candidate_urls_from_text(script_text))
@@ -831,7 +839,7 @@ class _StealthRequest:
             if not fetched:
                 continue
 
-            status, body_text, final_url = fetched
+            status, body_text, final_url, body_bytes = fetched
             if status != 200 or not body_text:
                 continue
 
@@ -864,6 +872,7 @@ class _StealthRequest:
                 url=page_url,
                 status=status,
                 content=body_text,
+                content_bytes=body_bytes,
                 markdown=markdown_text,
                 metadata=metadata,
                 via_proxy=proxy is not None,
@@ -901,7 +910,21 @@ class CurlCffiScraper:
         connect_timeout: int = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         read_timeout: int = DEFAULT_READ_TIMEOUT_SECONDS,
         secure: bool = True,
+        max_response_bytes: int = 10 * 1024 * 1024,
+        max_decompressed_bytes: int = 50 * 1024 * 1024,
+        max_redirects: int = 5,
     ) -> None:
+        from crawlsmith.security import _FetchPolicy
+
+        for name, value in (
+            ("max_response_bytes", max_response_bytes),
+            ("max_decompressed_bytes", max_decompressed_bytes),
+            ("max_redirects", max_redirects),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be an integer")
+            if value <= 0:
+                raise ValueError(f"{name} must be greater than zero")
         if not isinstance(secure, bool):
             raise TypeError("secure must be a bool")
         if secure and proxies:
@@ -922,6 +945,11 @@ class CurlCffiScraper:
             connect_timeout=connect_timeout,
             read_timeout=read_timeout,
             secure_transport=_SecureTransport(
+                policy=_FetchPolicy(
+                    max_response_bytes=max_response_bytes,
+                    max_decompressed_bytes=max_decompressed_bytes,
+                    max_redirects=max_redirects,
+                ),
                 secure=secure,
                 connect_timeout=connect_timeout,
                 read_timeout=read_timeout,

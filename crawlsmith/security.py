@@ -594,6 +594,9 @@ class _SecureTransport:
                     raise _DeadlineExceeded()
             if decoder and not decoder.eof:
                 raise _InvalidContentEncoding()
+            # Keep the decompressed byte chunks as the canonical body. The
+            # consumer joins them once; successful results can share that bytes
+            # object between internal processing and the public API.
             hop.content = b"".join(chunks)
             hop.bytes_received = received
         except (_TooLarge, _InvalidContentEncoding):
