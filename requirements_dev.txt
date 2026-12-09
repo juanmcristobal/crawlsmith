@@ -1,12 +1,12 @@
-black==26.10.1
-isort==9.0.2
-pip==26.2.2
-bump2version==1.0.1
-wheel==0.48.0
-flake8==7.4.1
-tox==4.65.0
-coverage==7.16.2
-Click==8.5.0
-pytest==9.1.1
-pytest-runner==6.0.1
-build==1.6.1
+# Development tools. Pip selects the newest release compatible with the active Python.
+-r requirements.txt
+
+black>=26.10.1
+isort>=9.0.2
+bump2version>=1.0.1
+flake8>=7.4.1
+tox>=4.65.0
+coverage>=7.10.3
+pytest>=9.0.3
+build>=1.6.1
+twine>=7.0.0

@@ -35,7 +35,7 @@ pip install crawlsmith
 
 Requirements:
 
-- Python 3.10+
+- Python 3.11.5+
 
 ## Quick Start
 
@@ -160,6 +160,7 @@ async def main() -> None:
             "proxy-3.example:8080",
         ],
         min_content_length=2000,
+        secure=False,
     )
 
     result = await scraper.fetch("https://example.com")
@@ -210,18 +211,59 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-If you need to disable TLS certificate verification for a controlled internal
-environment, set `verify=False`.
+Proxy use is incompatible with destination validation because the proxy may
+resolve the target hostname. Set `secure=False` explicitly when using proxies;
+this also permits private destinations and disables DNS pinning and SSRF checks.
+Streaming download limits, decompression limits, redirect limits, and timeouts
+remain active. To disable TLS verification in a controlled environment, also
+set `verify=False` and `secure=False`.
 
 ### Security Notes
 
-Crawlsmith fetches whatever the target page leads it to: it follows redirects
-and, for JavaScript app shells, requests up to 20 API URLs found in the page or
-its scripts, which may live on other hosts. It does not block private,
-loopback, or cloud metadata addresses. If you fetch untrusted URLs from a
-server, run it with egress restrictions (e.g. a proxy or firewall that denies
-internal networks). Gzip payloads larger than 50 MB decompressed are not
-expanded.
+Crawlsmith fetches redirects and, for JavaScript app shells, requests up to 20
+API URLs found in the page or its scripts. The default `secure=True` validates
+the initial URL, every redirect, and every discovered URL; it pins DNS to the
+validated address and blocks loopback, private, link-local, multicast, and
+reserved destinations. TLS verification is on by default. Crawlsmith also
+limits redirects (5), transferred bytes (10 MiB), decompressed bytes (50 MiB),
+and the total fetch time (the configured connect plus read timeout, 20 seconds
+by default, including SPA discovery).
+
+```python
+import asyncio
+
+from crawlsmith import CurlCffiScraper
+
+
+async def main() -> None:
+    result = await CurlCffiScraper().fetch("https://example.com")
+    print(result.ok, result.error_type, result.security_block_reason)
+
+
+asyncio.run(main())
+```
+
+`secure=False` is the explicit compatibility escape hatch for destinations
+that cannot be validated, such as private services or proxy-routed requests:
+
+```python
+scraper = CurlCffiScraper(proxies=["http://proxy.example:8080"], secure=False)
+```
+
+This disables SSRF address validation; environment proxies are honored and
+`verify=False` is accepted. Direct connections may still be pinned to the
+resolver's first answer, but that address is not classified and proxy
+connections may resolve the target remotely. Resource ceilings and manual
+redirect handling remain active. Credentials in URLs are therefore available
+only in this explicitly less restricted mode. Insecure mode still supports
+only HTTP and HTTPS. Brotli and Zstandard response encodings are rejected
+because their automatic decoder cannot provide the same bounded expansion
+guarantee.
+
+**Behavior change from 0.3.0:** the default is now secure. Requests to private
+or reserved addresses are blocked, and explicit/environment proxies or
+`verify=False` cannot be used unless `secure=False` is passed. The former
+unbounded compatibility transport is no longer selected implicitly.
 
 ### Handle Errors Explicitly
 
@@ -318,7 +360,8 @@ The Markdown output includes YAML frontmatter with metadata (title, author, tags
 crawlsmith fetch --url https://example.com \
   --proxy http://user:pass@proxy-1.example:8080 \
   --proxy http://user:pass@proxy-2.example:8080 \
-  --min-content-length 2000
+  --min-content-length 2000 \
+  --insecure-transport
 ```
 
 ### Force an Impersonation Profile
@@ -336,6 +379,10 @@ crawlsmith fetch --url https://example.com --timeout 20
 ```bash
 crawlsmith fetch --url https://example.com --insecure
 ```
+
+`--insecure` disables TLS verification and is rejected with the default secure
+transport. Pair it with `--insecure-transport` only when intentionally opting
+out of SSRF protection. Proxy requests also require `--insecure-transport`.
 
 ### CLI Exit Codes
 

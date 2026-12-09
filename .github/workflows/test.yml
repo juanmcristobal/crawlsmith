@@ -1,4 +1,4 @@
-﻿name: Test
+name: Test
 
 on:
   push:
@@ -14,10 +14,12 @@ jobs:
       matrix:
         os: ["ubuntu-latest"]
         python-version:
-          - "3.10"
           - "3.11"
           - "3.12"
           - "3.13"
+          - "3.14"
+          - "3.15"
+        dependencies: [minimum, latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -26,22 +28,33 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           architecture: "x64"
-      - name: Install dependencies
+      - name: Install minimum supported dependencies
+        if: matrix.dependencies == 'minimum'
         run: |
-          python -m pip install --upgrade pip setuptools wheel
-          pip install coverage pytest
-          pip install -e .
+          python -m pip install \
+            "click==8.1.0" \
+            "curl_cffi==0.17.1" \
+            "domdown==0.3.11" \
+            "pytest==9.0.3" \
+            "coverage>=7.10.3"
+          python -m pip install --no-deps -e .
+      - name: Install latest stable dependencies
+        if: matrix.dependencies == 'latest'
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install coverage pytest flake8
+          python -m pip install -e .
+      - name: Install lint tool for minimum dependency job
+        if: matrix.dependencies == 'minimum'
+        run: python -m pip install flake8
+      - name: Check dependency consistency
+        run: python -m pip check
+      - name: Compile sources
+        run: python -m compileall -q crawlsmith tests
+      - name: Flake8
+        run: flake8 crawlsmith
       - name: PyTest
-        run: |
-          coverage run --source crawlsmith -m pytest
-          pytest tests/
+        run: coverage run --source crawlsmith -m pytest
       - name: Coverage
-        env:
-          GITHUB_TOKEN: ${{ secrets.github_token }}
-          COVERALLS_FLAG_NAME: ${{ matrix.python-version }}
-          COVERALLS_PARALLEL: true
-        if: (! contains(matrix.python-version, 'pypy'))
         run: |
           coverage report --show-missing --fail-under=95
-          pip install coveralls
-          coverage report --show-missing

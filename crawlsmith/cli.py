@@ -36,6 +36,11 @@ def cli():
     help="Minimum content length for proxy success",
 )
 @click.option("--insecure", is_flag=True, help="Disable TLS verification")
+@click.option(
+    "--secure/--insecure-transport",
+    default=True,
+    help="Enable or explicitly disable SSRF protection",
+)
 @click.option("--print-content", is_flag=True, help="Print the response body")
 @click.option("--print-markdown", is_flag=True, help="Print the markdown version")
 def fetch_command(
@@ -45,6 +50,7 @@ def fetch_command(
     timeout: int,
     min_content_length: int,
     insecure: bool,
+    secure: bool,
     print_content: bool,
     print_markdown: bool,
 ) -> int:
@@ -60,6 +66,7 @@ def fetch_command(
         proxies=list(proxy),
         impersonate=impersonate,
         verify=not insecure,
+        secure=secure,
         min_content_length=min_content_length,
         read_timeout=timeout,
     )

@@ -9,6 +9,7 @@ import json
 import random
 import re
 import ssl
+import time
 import zlib
 from dataclasses import asdict, dataclass
 from html import unescape
@@ -23,6 +24,11 @@ except ImportError:  # pragma: no cover - exercised only without dependency inst
     curl_requests = None
     curl_errors = None
 
+from crawlsmith.security import (  # noqa: E402
+    SECURITY_ERROR_TYPE,
+    _SecureTransport,
+)
+
 try:
     from domdown import DomdownOptions, html_to_markdown
 except ImportError:  # pragma: no cover - exercised only without dependency installed
@@ -35,6 +41,7 @@ ERROR_TYPE_CONNECTION = "CONNECTION"
 ERROR_TYPE_SSL = "SSL"
 ERROR_TYPE_INVALID_URL = "INVALID_URL"
 ERROR_TYPE_BLOCKED = "BLOCKED"
+ERROR_TYPE_SECURITY = SECURITY_ERROR_TYPE
 ERROR_TYPE_HTTP_403 = "HTTP_403"
 ERROR_TYPE_HTTP_429 = "HTTP_429"
 ERROR_TYPE_HTTP_4XX = "HTTP_4XX"
@@ -156,13 +163,6 @@ _CURL_REQUESTS_ERROR = tuple(
     )
     if t
 )
-_CURL_REQUESTS_ERROR_TYPES = _CURL_REQUESTS_ERROR or (Exception,)
-_CURL_REQUESTS_AND_TIMEOUT_TYPES = _CURL_REQUESTS_ERROR_TYPES + (
-    asyncio.TimeoutError,
-    ssl.SSLError,
-)
-
-
 @dataclass(frozen=True)
 class FetchResult:
     ok: bool
@@ -178,12 +178,23 @@ class FetchResult:
     content_length: int = 0
     markdown_length: int = 0
     is_blocked: bool = False
+    # Fields added by secure-http-fetch; all default for compatibility.
+    requested_url: str | None = None
+    final_url: str | None = None
+    mime_type: str | None = None
+    bytes_received: int = 0
+    redirect_count: int = 0
+    redirect_chain: tuple[str, ...] = ()
+    truncated: bool = False
+    security_block_reason: str | None = None
+    elapsed_ms: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 class BlockDetector:
+    # (pattern, reason) for interstitials that are never real content.
     STRONG_PATTERNS = [
         re.compile(r"Attention Required!\s*\|\s*Cloudflare", re.I),
         re.compile(r"Checking your browser", re.I),
@@ -685,7 +696,7 @@ def generate_fingerprint() -> dict[str, Any]:
     }
 
 
-class StealthRequest:
+class _StealthRequest:
     BROWSER_IMPERSONATIONS = [
         "chrome120",
         "chrome119",
@@ -702,6 +713,7 @@ class StealthRequest:
         min_content_length: int = MIN_CONTENT_LENGTH,
         connect_timeout: int = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         read_timeout: int = DEFAULT_READ_TIMEOUT_SECONDS,
+        secure_transport: Optional[Any] = None,
     ) -> None:
         self.proxies = list(proxies or [])
         self.verify = verify
@@ -709,6 +721,7 @@ class StealthRequest:
         self.min_content_length = min_content_length
         self.connect_timeout = connect_timeout
         self.read_timeout = read_timeout
+        self.secure_transport = secure_transport
 
     async def fetch(self, url: str) -> FetchResult:
         if curl_requests is None:
@@ -718,123 +731,23 @@ class StealthRequest:
                 error_type=ERROR_TYPE_CONNECTION,
                 error="curl_cffi is not installed",
             )
-
-        normalized_url = _normalize_github_blob_url(url)
-        headers = generate_fingerprint()["headers"]
-        last_result: FetchResult | None = None
-
-        async def _attempt(proxy_url: str | None) -> FetchResult:
-            proxy = None
-            if proxy_url:
-                proxy = (
-                    f"http://{proxy_url}"
-                    if not proxy_url.startswith("http")
-                    else proxy_url
-                )
-
-            try:
-                proxy_dict = cast(
-                    Any, {"http": proxy, "https": proxy} if proxy else None
-                )
-                response = await asyncio.to_thread(
-                    curl_requests.get,
-                    normalized_url,
-                    headers=headers,
-                    proxies=proxy_dict,
-                    timeout=(self.connect_timeout, self.read_timeout),
-                    verify=self.verify,
-                    allow_redirects=True,
-                    impersonate=cast(Any, self.impersonate),
-                )
-                status = response.status_code
-                text = _extract_response_text(response, url)
-                final_url = cast(str | None, getattr(response, "url", None))
-
-                if status == 200 and _looks_like_spa_shell(text):
-                    discovered = await self._discover_spa_data(
-                        page_url=url,
-                        html=text,
-                        headers=headers,
-                        proxy=proxy,
-                        proxy_url=proxy_url,
-                    )
-                    if discovered is not None:
-                        return discovered
-
-                content_length = len(text.encode("utf-8"))
-                is_blocked = BlockDetector.is_blocked(text, status)
-                metadata = _extract_metadata(
-                    response,
-                    text,
-                    requested_url=url,
-                    final_url=final_url,
-                    status=status,
-                )
-
-                if is_blocked:
-                    return FetchResult(
-                        ok=False,
-                        url=url,
-                        status=status,
-                        error_type=ERROR_TYPE_BLOCKED,
-                        error=BlockDetector.get_block_reason(text)
-                        or "Anti-bot challenge detected",
-                        metadata=metadata,
-                        via_proxy=proxy is not None,
-                        proxy_url=proxy_url,
-                        content_length=content_length,
-                        is_blocked=True,
-                    )
-
-                if status == 200:
-                    markdown_text = _convert_html_to_markdown(text, base_url=url)
-                    return FetchResult(
-                        ok=True,
-                        url=url,
-                        status=status,
-                        content=text,
-                        markdown=markdown_text,
-                        metadata=metadata,
-                        via_proxy=proxy is not None,
-                        proxy_url=proxy_url,
-                        content_length=content_length,
-                        markdown_length=len(markdown_text),
-                        is_blocked=False,
-                    )
-
-                return FetchResult(
-                    ok=False,
-                    url=url,
-                    status=status,
-                    error_type=_classify_status(status),
-                    error=f"HTTP {status}",
-                    metadata=metadata,
-                    via_proxy=proxy is not None,
-                    proxy_url=proxy_url,
-                    content_length=content_length,
-                    markdown_length=0,
-                    is_blocked=False,
-                )
-            except _CURL_REQUESTS_AND_TIMEOUT_TYPES as exc:
-                error_type, message = _classify_exception(exc)
-                return FetchResult(
-                    ok=False,
-                    url=url,
-                    status=None,
-                    error_type=error_type,
-                    error=message,
-                    via_proxy=proxy is not None,
-                    proxy_url=proxy_url,
-                    content_length=0,
-                    markdown_length=0,
-                    is_blocked=False,
-                )
+        if self.secure_transport is None:
+            return FetchResult(
+                ok=False,
+                url=url,
+                error_type=ERROR_TYPE_CONNECTION,
+                error="HTTP transport is unavailable",
+            )
 
         if self.proxies:
             to_try = list(dict.fromkeys(self.proxies))
             random.shuffle(to_try)
+            deadline = time.monotonic() + self.connect_timeout + self.read_timeout
+            last_result: FetchResult | None = None
             for proxy_url in to_try[: min(3, len(to_try))]:
-                result = await _attempt(proxy_url)
+                result = await self._secure_fetch(
+                    url, proxy_url=proxy_url, deadline=deadline
+                )
                 last_result = result
                 if result.status in NON_RETRYABLE_HTTP_STATUSES:
                     return result
@@ -853,7 +766,121 @@ class StealthRequest:
                 proxy_url=to_try[0] if to_try else None,
             )
 
-        return await _attempt(None)
+        return await self._secure_fetch(url)
+
+    async def _secure_fetch(
+        self,
+        url: str,
+        *,
+        proxy_url: str | None = None,
+        deadline: float | None = None,
+    ) -> FetchResult:
+        """Fetch through the bounded transport used in both security modes."""
+        headers = generate_fingerprint()["headers"]
+        transport_url = _normalize_github_blob_url(url)
+        if deadline is None:
+            deadline = time.monotonic() + self.connect_timeout + self.read_timeout
+        outcome = await self.secure_transport.fetch(
+            transport_url,
+            headers=headers,
+            impersonate=self.impersonate,
+            verify=self.verify,
+            proxy=proxy_url,
+            deadline=deadline,
+        )
+
+        common = dict(
+            url=url,
+            requested_url=url,
+            final_url=outcome.final_url,
+            mime_type=outcome.mime_type,
+            bytes_received=outcome.bytes_received,
+            redirect_count=outcome.redirect_count,
+            redirect_chain=outcome.redirect_chain,
+            truncated=outcome.truncated,
+            security_block_reason=outcome.security_block_reason,
+            elapsed_ms=outcome.elapsed_ms,
+            content_length=len(outcome.content),
+            via_proxy=proxy_url is not None,
+            proxy_url=proxy_url,
+        )
+
+        if outcome.security_block_reason is not None:
+            return FetchResult(
+                ok=False,
+                status=outcome.status,
+                error_type=outcome.error_type or ERROR_TYPE_SECURITY,
+                error=f"Blocked by security policy: {outcome.security_block_reason}",
+                **common,
+            )
+        if outcome.ok is False and outcome.status is None:
+            return FetchResult(
+                ok=False,
+                status=None,
+                error_type=outcome.error_type or ERROR_TYPE_CONNECTION,
+                error=outcome.error_message or "Secure request failed",
+                **common,
+            )
+
+        text = outcome.content.decode("utf-8", errors="replace")
+        if outcome.ok and outcome.status == 200 and _looks_like_spa_shell(text):
+            discovered = await self._discover_spa_data(
+                page_url=url,
+                html=text,
+                headers=headers,
+                proxy=(
+                    f"http://{proxy_url}"
+                    if proxy_url and "://" not in proxy_url
+                    else proxy_url
+                ),
+                proxy_url=proxy_url,
+                deadline=deadline,
+            )
+            if discovered is not None:
+                return discovered
+
+        metadata = _extract_metadata(
+            _OutcomeResponseShim(outcome),
+            text,
+            requested_url=url,
+            final_url=outcome.final_url,
+            status=outcome.status,
+        )
+
+        if outcome.status is not None and BlockDetector.is_blocked(text, outcome.status):
+            return FetchResult(
+                ok=False,
+                status=outcome.status,
+                error_type=ERROR_TYPE_BLOCKED,
+                error=BlockDetector.get_block_reason(text)
+                or "Anti-bot challenge detected",
+                metadata=metadata,
+                is_blocked=True,
+                **common,
+            )
+
+        if outcome.ok and outcome.status == 200:
+            markdown_text = _convert_html_to_markdown(text, base_url=url)
+            return FetchResult(
+                ok=True,
+                status=outcome.status,
+                content=text,
+                markdown=markdown_text,
+                metadata=metadata,
+                markdown_length=len(markdown_text),
+                **common,
+            )
+
+        return FetchResult(
+            ok=False,
+            status=outcome.status,
+            error_type=_classify_status(outcome.status or 0)
+            if outcome.status
+            else ERROR_TYPE_UNKNOWN,
+            error=f"HTTP {outcome.status}",
+            metadata=metadata,
+            **common,
+        )
 
     async def _discover_spa_data(
         self,
@@ -863,6 +890,7 @@ class StealthRequest:
         headers: dict[str, str],
         proxy: str | None,
         proxy_url: str | None,
+        deadline: float | None = None,
     ) -> FetchResult | None:
         script_urls = _extract_script_urls_from_html(html, page_url)
         if not script_urls:
@@ -872,28 +900,26 @@ class StealthRequest:
         candidate_urls: list[str] = []
 
         async def _fetch_text(target_url: str) -> tuple[int, str, str | None] | None:
-            try:
-                response = await asyncio.to_thread(
-                    curl_requests.get,
-                    target_url,
-                    headers=headers,
-                    proxies=cast(
-                        Any, {"http": proxy, "https": proxy} if proxy else None
-                    ),
-                    timeout=(self.connect_timeout, self.read_timeout),
-                    verify=self.verify,
-                    allow_redirects=True,
-                    impersonate=cast(Any, self.impersonate),
-                )
-            except _CURL_REQUESTS_AND_TIMEOUT_TYPES:
+            if self.secure_transport is None:
                 return None
-
-            status = response.status_code
-            text = _extract_response_text(response, target_url)
-            final_url = cast(str | None, getattr(response, "url", None))
-            return status, text, final_url
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            outcome = await self.secure_transport.fetch(
+                target_url,
+                headers=headers,
+                impersonate=self.impersonate,
+                verify=self.verify,
+                proxy=proxy_url,
+                deadline=deadline,
+            )
+            if not outcome.ok or outcome.security_block_reason is not None:
+                return None
+            text = outcome.content.decode("utf-8", errors="replace")
+            return outcome.status, text, outcome.final_url
 
         for script_url in script_urls[:3]:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             fetched = await _fetch_text(script_url)
             if not fetched:
                 continue
@@ -910,6 +936,8 @@ class StealthRequest:
         )
 
         for candidate_url in candidate_urls:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             normalized = _normalize_api_candidate_url(candidate_url, page_url)
             if normalized in seen:
                 continue
@@ -967,6 +995,21 @@ class StealthRequest:
         return None
 
 
+class _OutcomeResponseShim:
+    """Minimal response-like object for metadata extraction from secure outcomes."""
+
+    def __init__(self, outcome: Any) -> None:
+        self.headers = outcome.headers
+        self.content = outcome.content
+
+    @property
+    def text(self) -> str:
+        body = self.content
+        if isinstance(body, bytes):
+            return body.decode("utf-8", errors="replace")
+        return ""
+
+
 class CurlCffiScraper:
     def __init__(
         self,
@@ -976,15 +1019,33 @@ class CurlCffiScraper:
         min_content_length: int = MIN_CONTENT_LENGTH,
         connect_timeout: int = DEFAULT_CONNECT_TIMEOUT_SECONDS,
         read_timeout: int = DEFAULT_READ_TIMEOUT_SECONDS,
+        secure: bool = True,
     ) -> None:
-        self.stealth_request = StealthRequest(
+        if not isinstance(secure, bool):
+            raise TypeError("secure must be a bool")
+        if secure and proxies:
+            raise ValueError(
+                "proxies cannot be used with secure=True; set secure=False "
+                "to use a proxy without SSRF protection"
+            )
+        if secure and not verify:
+            raise ValueError(
+                "TLS verification cannot be disabled with secure=True; "
+                "set secure=False to disable it"
+            )
+        self._request = _StealthRequest(
             proxies=proxies,
             verify=verify,
             impersonate=impersonate,
             min_content_length=min_content_length,
             connect_timeout=connect_timeout,
             read_timeout=read_timeout,
+            secure_transport=_SecureTransport(
+                secure=secure,
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
+            ),
         )
 
     async def fetch(self, url: str) -> FetchResult:
-        return await self.stealth_request.fetch(url)
+        return await self._request.fetch(url)

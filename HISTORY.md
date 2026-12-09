@@ -1,6 +1,28 @@
 # History
 
 
+## 0.4.0 (unreleased)
+
+* Enable SSRF protection, DNS pinning, validated redirects/discovery, bounded
+  streaming downloads, and TLS verification by default
+* Add `secure=False` as an explicit compatibility option for proxy and private
+  destination use; resource limits remain active
+* Keep the existing scraper options while removing public `FetchPolicy`
+  configuration and unifying timeout handling
+* **Behavior change from 0.3.0:** private/reserved destinations, proxies, and
+  `verify=False` require `secure=False`; TLS verification remains enabled by
+  default
+* Pin all validated addresses for one host/port in a single `CURLOPT_RESOLVE`
+  entry; enforce proxy/TLS restrictions again inside the secure transport
+* Bound decompression incrementally, support concatenated gzip members, and
+  reject truncated or malformed encoded responses
+* Refresh dependency floors and development tooling; remove obsolete
+  `pytest-runner` configuration and the incorrect universal-wheel setting
+* **Behavior change from 0.3.0:** require Python 3.11.5+ (Python 3.10 is
+  end-of-life) so Domdown can resolve patched SoupSieve 4.x; require
+  `curl_cffi>=0.17.1` and `domdown>=0.3.11`
+
+
 ## 0.3.0 (2026-10-27)
 
 * Cap gzip decompression at 50 MB and SPA API discovery at 20 requests
