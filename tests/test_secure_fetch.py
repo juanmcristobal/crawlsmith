@@ -265,10 +265,12 @@ def test_secure_validation_handles_public_ip_literals_and_dns_failures():
     assert decision.pinned_addresses == ()
 
     failed = run(public.resolve_and_validate("http://public.test/"))
-    assert failed.block_reason == "DNS_FAILURE"
+    assert failed.error_type == "DNS"
+    assert failed.block_reason is None
     empty = _SecureTransport(resolver=empty_resolver)
     decision = run(empty.resolve_and_validate("http://public.test/"))
-    assert decision.block_reason == "DNS_FAILURE"
+    assert decision.error_type == "DNS"
+    assert decision.block_reason is None
 
 
 def test_parse_target_always_rejects_credentials():
@@ -622,8 +624,7 @@ def test_content_length_over_max_rejected_without_reading(http_server):
     port, handler = http_server
     handler.routes = {
         "/declared": {
-            "body": b"",
-            "content_length": 999999999,
+            "body": b"x" * (128 * 1024),
         }
     }
     transport = make_transport({TEST_HOST: ["127.0.0.1"]}, loopback_policy())
@@ -784,8 +785,8 @@ def test_real_curl_multi_ip_pin_caps_chunked_body_and_closes_connection(monkeypa
 def test_byte_counter_aborts_mid_stream():
     """Unit test of the streaming byte counter with an injected session.
 
-    Uses a fake transport session so the counter (not the libcurl-level
-    MAXFILESIZE cap) is exercised deterministically.
+    Uses a fake transport session so the streaming counter is exercised
+    deterministically.
     """
 
     class FakeResponse:
@@ -995,6 +996,7 @@ def test_truncated_gzip_is_not_returned_as_success():
     assert result.ok is False
     assert result.content == b""
     assert result.security_block_reason == "INVALID_CONTENT_ENCODING"
+    assert result.status == 200
 
 
 def test_incremental_gzip_decoder_stops_at_decompressed_limit():
@@ -1059,6 +1061,7 @@ def test_unsupported_automatic_content_encoding_is_rejected():
     result = run(transport.fetch(f"http://{TEST_HOST}/"))
     assert result.ok is False
     assert result.security_block_reason == SECURITY_BLOCK_UNSUPPORTED_CONTENT_ENCODING
+    assert result.status == 200
 
 
 def test_total_timeout(http_server):
@@ -1160,6 +1163,70 @@ def test_public_scraper_custom_redirect_limit(http_server):
     result = run(scraper.fetch(f"http://{TEST_HOST}:{port}/one"))
     assert result.error_type == "SECURITY"
     assert result.security_block_reason == SECURITY_BLOCK_TOO_MANY_REDIRECTS
+
+
+@pytest.mark.parametrize("status,error_type", [(403, "HTTP_403"), (429, "HTTP_429")])
+def test_ordinary_http_forbidden_or_rate_limit_is_not_a_challenge(
+    http_server, status, error_type
+):
+    port, handler = http_server
+    handler.routes = {"/ordinary": {"status": status, "body": b"Ordinary HTTP error"}}
+    result = run(
+        CurlCffiScraper(secure=False, min_content_length=0).fetch(
+            f"http://{TEST_HOST}:{port}/ordinary"
+        )
+    )
+    assert result.ok is False
+    assert result.status == status
+    assert result.error_type == error_type
+    assert result.error_code == error_type
+    assert result.is_blocked is False
+
+
+def test_detected_challenge_has_safe_descriptive_error(http_server):
+    port, handler = http_server
+    handler.routes = {
+        "/challenge": {"body": b"<html>Attention Required! | Cloudflare</html>"}
+    }
+    result = run(
+        CurlCffiScraper(secure=False, min_content_length=0).fetch(
+            f"http://{TEST_HOST}:{port}/challenge"
+        )
+    )
+    assert result.error_type == "BLOCKED"
+    assert result.error_code == "BLOCKED"
+    assert result.is_blocked is True
+    assert "re.compile" not in result.error
+    assert "challenge" in result.error.lower()
+
+
+@pytest.mark.parametrize("status,has_body", [(201, True), (204, False), (206, False)])
+def test_2xx_result_semantics(http_server, status, has_body):
+    port, handler = http_server
+    handler.routes = {"/ok": {"status": status, "body": b"representation"}}
+    result = run(
+        CurlCffiScraper(secure=False, min_content_length=0).fetch(
+            f"http://{TEST_HOST}:{port}/ok"
+        )
+    )
+    assert result.ok is True
+    assert result.status == status
+    assert (result.content_bytes is not None) is has_body
+
+
+def test_size_error_preserves_http_status(http_server):
+    port, handler = http_server
+    handler.routes = {"/large": {"status": 413, "body": b"x" * 4096}}
+    result = run(
+        CurlCffiScraper(
+            secure=False, min_content_length=0, max_response_bytes=512
+        ).fetch(f"http://{TEST_HOST}:{port}/large")
+    )
+    assert result.ok is False
+    assert result.status == 413
+    assert result.truncated is True
+    assert result.content_bytes is None
+    assert result.error_code == "RESPONSE_TOO_LARGE"
 
 
 def test_proxy_requires_explicit_insecure_mode():
@@ -1412,6 +1479,20 @@ def test_ssrf_block_is_exposed_as_security_fetch_result():
     assert result.ok is False
     assert result.error_type == "SECURITY"
     assert result.security_block_reason == SECURITY_BLOCK_PRIVATE_NETWORK
+
+
+def test_dns_resolution_failure_is_not_an_ssrf_block():
+    async def failing_resolver(host, port):
+        raise OSError("temporary resolver failure")
+
+    scraper = CurlCffiScraper()
+    scraper._request.secure_transport = _SecureTransport(resolver=failing_resolver)
+    result = run(scraper.fetch("http://dns-failure.test/"))
+    assert result.ok is False
+    assert result.error_type == "DNS"
+    assert result.error_code == "DNS"
+    assert result.security_block_reason is None
+    assert result.status is None
 
 
 def test_insecure_mode_still_enforces_resource_limits():

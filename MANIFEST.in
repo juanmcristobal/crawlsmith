@@ -1,5 +1,6 @@
 include AUTHORS.md
 include HISTORY.md
+include INGESTRA_ERROR_CONTRACT.md
 include README.md
 include requirements.txt
 
