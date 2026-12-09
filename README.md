@@ -231,6 +231,9 @@ class CurlCffiScraper:
         connect_timeout: int = 5,
         read_timeout: int = 15,
         secure: bool = True,
+        max_response_bytes: int = 10 * 1024 * 1024,
+        max_decompressed_bytes: int = 50 * 1024 * 1024,
+        max_redirects: int = 5,
     ) -> None: ...
 ```
 
@@ -248,6 +251,11 @@ class CurlCffiScraper:
 - `secure`: enable destination validation, DNS pinning, and the secure-mode
   proxy/TLS restrictions; defaults to `True`. `secure=False` opts out of SSRF
   protection while retaining the transport resource limits.
+- `max_response_bytes`: maximum transferred body size; defaults to 10 MiB.
+- `max_decompressed_bytes`: maximum body size after decompression; defaults to
+  50 MiB.
+- `max_redirects`: maximum redirects followed; defaults to 5. All three values
+  must be positive integers and remain enforced with `secure=False`.
 
 The total fetch deadline is `connect_timeout + read_timeout`. Constructor
 combinations that conflict with secure mode raise an exception; Crawlsmith does
@@ -263,6 +271,7 @@ not silently change modes.
 | `url` | URL supplied to `fetch`. |
 | `status` | HTTP status code, when a response was received. |
 | `content` | Decoded response text for a successful page fetch; otherwise usually `None`. |
+| `content_bytes` | Exact decompressed response body bytes, before charset decoding; `None` unless a complete successful HTTP body was returned. Omitted from `repr` and `to_dict()` by default; use `to_dict(include_content_bytes=True)` to include it. |
 | `markdown` | Markdown converted from a successful HTML response; otherwise usually `None`. |
 | `metadata` | Extracted document, Open Graph, Twitter, and HTTP metadata when available. |
 | `error_type` | Normalized error category; `None` when no error was reported. |

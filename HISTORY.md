@@ -1,7 +1,14 @@
 # History
 
 
-## 0.4.0 (unreleased)
+## 0.5.0 (2026-12-09, unreleased)
+
+* Expose complete decompressed response bodies as `FetchResult.content_bytes`;
+  keep binary payloads out of `repr` and default dictionary serialization
+* Allow configuring downloaded and decompressed response limits and redirect
+  count through `CurlCffiScraper`, retaining the existing defaults
+
+## 0.4.0 (2026-12-09)
 
 * Enable SSRF protection, DNS pinning, validated redirects/discovery, bounded
   streaming downloads, and TLS verification by default
