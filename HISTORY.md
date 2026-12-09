@@ -1,6 +1,35 @@
 # History
 
 
+## 0.4.0 (unreleased)
+
+* Enable SSRF protection, DNS pinning, validated redirects/discovery, bounded
+  streaming downloads, and TLS verification by default
+* Add `secure=False` as an explicit compatibility option for proxy and private
+  destination use; resource limits remain active
+* Keep the scraper configuration small and use its connection and read timeout
+  options as the single source for the total fetch deadline
+* **Behavior change from 0.3.0:** private/reserved destinations are blocked by
+  default; explicit proxies and `verify=False` require `secure=False`.
+  Environment proxies are ignored in secure mode; TLS verification remains on
+  by default
+* Pin all validated addresses for one host/port in a single `CURLOPT_RESOLVE`
+  entry; enforce proxy/TLS restrictions again inside the secure transport
+* Bound decompression incrementally, support concatenated gzip members, and
+  reject truncated or malformed encoded responses
+* Refresh dependency floors and development tooling; remove obsolete
+  `pytest-runner` configuration and the incorrect universal-wheel setting;
+  align isort with Black so repeated `make lint` runs are stable
+* Replace random browser profile selection with `curl_cffi`'s generic `chrome`
+  alias by default; retain generic aliases and concrete profiles. An explicit
+  `impersonate=None` delegates to curl_cffi without browser impersonation
+* Temporarily support Python 3.11.5–3.14; defer Python 3.15 until its test
+  environment is stable.
+* **Behavior change from 0.3.0:** require Python 3.11.5+ (Python 3.10 is
+  end-of-life); require `click>=8.1`, `curl_cffi>=0.17.1`, and
+  `domdown>=0.3.11`
+
+
 ## 0.3.0 (2026-10-27)
 
 * Cap gzip decompression at 50 MB and SPA API discovery at 20 requests

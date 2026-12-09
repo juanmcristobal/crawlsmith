@@ -9,16 +9,24 @@ from click.testing import CliRunner
 
 import crawlsmith.crawlsmith as crawlsmith_module
 from crawlsmith import cli
-from crawlsmith.crawlsmith import (ERROR_TYPE_BLOCKED, ERROR_TYPE_HTTP_403,
-                                   ERROR_TYPE_HTTP_429, BlockDetector,
-                                   CurlCffiScraper, FetchResult,
-                                   _classify_exception, _classify_status,
-                                   _convert_html_to_markdown,
-                                   _extract_response_text, _header_map,
-                                   _is_gzip_payload, _looks_like_spa_shell,
-                                   _looks_like_xml_document,
-                                   _normalize_github_blob_url,
-                                   generate_fingerprint)
+from crawlsmith.crawlsmith import (
+    ERROR_TYPE_BLOCKED,
+    ERROR_TYPE_HTTP_403,
+    ERROR_TYPE_HTTP_429,
+    BlockDetector,
+    CurlCffiScraper,
+    FetchResult,
+    _classify_exception,
+    _classify_status,
+    _convert_html_to_markdown,
+    _extract_response_text,
+    _header_map,
+    _is_gzip_payload,
+    _looks_like_spa_shell,
+    _looks_like_xml_document,
+    _normalize_github_blob_url,
+)
+from crawlsmith.security import _FetchPolicy, _SecureTransport
 
 
 class DummyResponse:
@@ -30,6 +38,51 @@ class DummyResponse:
 
 class DummyCurlError(Exception):
     pass
+
+
+def use_fake_transport(scraper, fake_get):
+    """Adapt legacy response fakes to the bounded async transport."""
+
+    async def resolve_fake_host(host, port):
+        return ["93.184.216.34"]
+
+    class StreamResponse:
+        def __init__(self, response):
+            self.status_code = response.status_code
+            self.headers = response.headers
+            self.body = getattr(response, "content", None)
+            if self.body is None:
+                self.body = getattr(response, "text", "").encode("utf-8")
+            self.body = (
+                self.body.encode("utf-8") if isinstance(self.body, str) else self.body
+            )
+
+        async def aiter_content(self):
+            if self.body:
+                yield self.body
+
+    class FakeSession:
+        async def request(self, method, url, **kwargs):
+            return StreamResponse(fake_get(url, **kwargs))
+
+        async def aclose(self):
+            pass
+
+    scraper._request.secure_transport = _SecureTransport(
+        _FetchPolicy(),
+        secure=False,
+        resolver=resolve_fake_host,
+        session_factory=lambda **kwargs: FakeSession(),
+    )
+
+
+def test_impersonation_defaults_to_curl_chrome_alias_and_accepts_profiles():
+    assert CurlCffiScraper()._request.impersonate == "chrome"
+    assert CurlCffiScraper(impersonate="chrome")._request.impersonate == "chrome"
+    assert CurlCffiScraper(impersonate="chrome120")._request.impersonate == "chrome120"
+    assert CurlCffiScraper(impersonate="safari")._request.impersonate == "safari"
+    assert CurlCffiScraper(impersonate="firefox")._request.impersonate == "firefox"
+    assert CurlCffiScraper(impersonate=None)._request.impersonate is None
 
 
 def test_fetch_result_to_dict_preserves_fields():
@@ -44,7 +97,9 @@ def test_fetch_result_to_dict_preserves_fields():
         markdown_length=0,
     )
 
-    assert result.to_dict() == {
+    # New secure-http-fetch fields are additive; original fields must be
+    # preserved exactly in to_dict().
+    expected = {
         "ok": True,
         "url": "https://example.com",
         "status": 200,
@@ -59,6 +114,9 @@ def test_fetch_result_to_dict_preserves_fields():
         "markdown_length": 0,
         "is_blocked": False,
     }
+    result_dict = result.to_dict()
+    for key, value in expected.items():
+        assert result_dict[key] == value
 
 
 def test_classify_status_maps_http_families():
@@ -262,10 +320,9 @@ def test_normalize_github_blob_url_maps_to_raw():
     )
 
 
-def test_helper_functions_cover_headers_gzip_xml_and_fingerprint():
+def test_helper_functions_cover_headers_gzip_and_xml():
     response = DummyResponse(headers={"Content-Type": "text/plain", "X-Test": 1})
     headers = _header_map(response)
-    fingerprint = generate_fingerprint()
 
     assert headers == {"content-type": "text/plain", "x-test": "1"}
     assert (
@@ -278,8 +335,6 @@ def test_helper_functions_cover_headers_gzip_xml_and_fingerprint():
     )
     assert _looks_like_xml_document("<?xml version='1.0'?><feed></feed>") is True
     assert _looks_like_xml_document("<html></html>") is False
-    assert fingerprint["http2"] is True
-    assert "User-Agent" in fingerprint["headers"]
 
 
 def test_extract_page_identifiers_and_api_normalization():
@@ -421,6 +476,7 @@ def test_fetch_discovers_json_api_from_spa_shell(monkeypatch):
     )
 
     scraper = CurlCffiScraper()
+    use_fake_transport(scraper, fake_get)
     result = asyncio.run(
         scraper.fetch("https://www.cve.org/cverecord?id=CVE-2026-12958")
     )
@@ -487,18 +543,12 @@ def test_discover_spa_data_handles_failures_and_returns_none(monkeypatch):
         "curl_requests",
         type("Requests", (), {"get": staticmethod(fake_get)})(),
     )
-    monkeypatch.setattr(
-        crawlsmith_module,
-        "_CURL_REQUESTS_AND_TIMEOUT_TYPES",
-        (DummyCurlError,),
-    )
-
     scraper = CurlCffiScraper()
+    use_fake_transport(scraper, fake_get)
     result = asyncio.run(
-        scraper.stealth_request._discover_spa_data(
+        scraper._request._discover_spa_data(
             page_url="https://example.com/page?id=ABC-123",
             html=HtmlResponse().text,
-            headers={"User-Agent": "ua"},
             proxy=None,
             proxy_url=None,
         )
@@ -534,6 +584,7 @@ def test_fetch_normalizes_github_blob_url_before_request(monkeypatch):
     )
 
     scraper = CurlCffiScraper()
+    use_fake_transport(scraper, fake_get)
     result = asyncio.run(
         scraper.fetch(
             "https://github.com/PaloAltoNetworks/Unit42-timely-threat-intel/blob/main/README.md"
@@ -578,7 +629,7 @@ def test_cli_help_renders():
 
     assert result.exit_code == 0
     assert "URL to fetch" in result.output
-    assert "URL to fetch" in result.output
+    assert "default: chrome" in result.output
 
 
 def test_cli_without_url_prints_help():
@@ -618,9 +669,11 @@ def test_cli_prints_json_and_optional_content(monkeypatch):
 
 
 def test_cli_returns_non_zero_for_failed_fetch(monkeypatch):
+    captured = {}
+
     class FakeScraper:
         def __init__(self, **kwargs):
-            self.kwargs = kwargs
+            captured.update(kwargs)
 
         async def fetch(self, url):
             return FetchResult(ok=False, url=url, error_type="CONNECTION", error="nope")
@@ -631,12 +684,30 @@ def test_cli_returns_non_zero_for_failed_fetch(monkeypatch):
     result = runner.invoke(cli.main, ["fetch", "https://example.com"])
 
     assert result.exit_code == 1
+    assert captured["impersonate"] == "chrome"
 
 
 def test_library_exports_public_api():
-    from crawlsmith import CurlCffiScraper
+    from inspect import signature
+
+    import crawlsmith
+    from crawlsmith import CurlCffiScraper, FetchResult
 
     assert CurlCffiScraper is not None
+    assert FetchResult is not None
+    assert crawlsmith.__all__ == ["CurlCffiScraper", "FetchResult"]
+    assert not hasattr(crawlsmith, "FetchPolicy")
+    assert not hasattr(crawlsmith, "SecureTransport")
+    assert signature(CurlCffiScraper).parameters["impersonate"].default == "chrome"
+    assert list(signature(CurlCffiScraper).parameters) == [
+        "proxies",
+        "impersonate",
+        "verify",
+        "min_content_length",
+        "connect_timeout",
+        "read_timeout",
+        "secure",
+    ]
 
 
 def test_error_type_blocked_constant_is_publicly_usable():
@@ -661,6 +732,7 @@ def test_fetch_returns_markdown_by_default(monkeypatch):
     )
 
     scraper = CurlCffiScraper()
+    use_fake_transport(scraper, fake_get)
     result = asyncio.run(scraper.fetch("https://example.com"))
 
     assert result.ok is True
@@ -668,7 +740,7 @@ def test_fetch_returns_markdown_by_default(monkeypatch):
     assert result.markdown is not None
     assert result.metadata is not None
     assert result.metadata["http"]["status"] == 200
-    assert result.metadata["http"]["final_url"] == "https://example.com/final"
+    assert result.metadata["http"]["final_url"] == "https://example.com"
     assert "# Title" in result.markdown
 
 
@@ -676,6 +748,7 @@ def test_scraper_does_not_expose_fetch_markdown_alias():
     scraper = CurlCffiScraper()
 
     assert not hasattr(scraper, "fetch_markdown")
+    assert not hasattr(scraper, "stealth_request")
 
 
 def test_fetch_handles_missing_dependency(monkeypatch):
@@ -734,16 +807,13 @@ def test_fetch_handles_blocked_http_error_and_exception_paths(monkeypatch):
     )
 
     scraper = CurlCffiScraper()
+    use_fake_transport(scraper, fake_get)
     blocked = asyncio.run(scraper.fetch("https://example.com/blocked"))
     errored = asyncio.run(scraper.fetch("https://example.com/error"))
 
     assert blocked.error_type == crawlsmith_module.ERROR_TYPE_BLOCKED
     assert blocked.is_blocked is True
     assert errored.error_type == crawlsmith_module.ERROR_TYPE_HTTP_5XX
-
-    monkeypatch.setattr(
-        crawlsmith_module, "_CURL_REQUESTS_AND_TIMEOUT_TYPES", (DummyCurlError,)
-    )
 
     def raising_get(*args, **kwargs):
         raise DummyCurlError("boom")
@@ -790,10 +860,14 @@ def test_fetch_with_proxies_returns_non_retryable_result(monkeypatch):
     )
     monkeypatch.setattr(crawlsmith_module.random, "shuffle", lambda items: None)
 
-    short_scraper = CurlCffiScraper(proxies=["p1", "p2"], min_content_length=100)
+    short_scraper = CurlCffiScraper(
+        proxies=["p1", "p2"], min_content_length=100, secure=False
+    )
+    use_fake_transport(short_scraper, fake_get)
     short_result = asyncio.run(short_scraper.fetch("https://example.com/short"))
 
-    non_retryable_scraper = CurlCffiScraper(proxies=["p1", "p2"])
+    non_retryable_scraper = CurlCffiScraper(proxies=["p1", "p2"], secure=False)
+    use_fake_transport(non_retryable_scraper, fake_get)
     non_retryable_result = asyncio.run(
         non_retryable_scraper.fetch("https://example.com/missing")
     )
@@ -827,7 +901,8 @@ def test_fetch_with_proxies_returns_last_result_when_all_attempts_fail(monkeypat
     )
     monkeypatch.setattr(crawlsmith_module.random, "shuffle", lambda items: None)
 
-    scraper = CurlCffiScraper(proxies=["p1", "p2"])
+    scraper = CurlCffiScraper(proxies=["p1", "p2"], secure=False)
+    use_fake_transport(scraper, fake_get)
     result = asyncio.run(scraper.fetch("https://example.com/server"))
 
     assert result.status == 500
@@ -838,7 +913,9 @@ def test_extract_response_text_handles_multi_member_gzip():
     payload = gzip.compress(b"part one ") + gzip.compress(b"part two")
     response = DummyResponse(content=payload, headers={})
 
-    assert _extract_response_text(response, "https://example.com") == "part one part two"
+    assert (
+        _extract_response_text(response, "https://example.com") == "part one part two"
+    )
 
 
 def test_extract_response_text_refuses_gzip_bomb(monkeypatch):
@@ -883,15 +960,12 @@ def test_discover_spa_data_caps_candidate_requests(monkeypatch):
         "curl_requests",
         type("Requests", (), {"get": staticmethod(fake_get)})(),
     )
-    monkeypatch.setattr(
-        crawlsmith_module, "_CURL_REQUESTS_AND_TIMEOUT_TYPES", (DummyCurlError,)
-    )
-
+    scraper = CurlCffiScraper(secure=False)
+    use_fake_transport(scraper, fake_get)
     result = asyncio.run(
-        CurlCffiScraper().stealth_request._discover_spa_data(
+        scraper._request._discover_spa_data(
             page_url="https://example.com/page",
             html=html,
-            headers={},
             proxy=None,
             proxy_url=None,
         )
