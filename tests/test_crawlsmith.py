@@ -126,6 +126,27 @@ def test_fetch_result_binary_body_is_opt_in_for_diagnostics():
     assert "pdf" not in repr(result)
 
 
+def test_error_code_is_derived_and_present_for_failed_results():
+    result = FetchResult(
+        ok=False,
+        url="https://example.com",
+        error_type="HTTP_5XX",
+        status=503,
+    )
+    assert result.error_code == "HTTP_503"
+    assert result.to_dict()["error_code"] == "HTTP_503"
+    assert FetchResult(ok=False, url="https://example.com").error_code == "UNKNOWN"
+    assert (
+        FetchResult(
+            ok=False,
+            url="https://example.com",
+            error_type="SECURITY",
+            security_block_reason="PRIVATE_NETWORK",
+        ).error_code
+        == "PRIVATE_NETWORK"
+    )
+
+
 def test_classify_status_maps_http_families():
     assert _classify_status(403) == ERROR_TYPE_HTTP_403
     assert _classify_status(429) == ERROR_TYPE_HTTP_429
@@ -150,7 +171,7 @@ def test_block_detector_does_not_flag_xml_feeds():
 
 
 def test_block_detector_handles_empty_and_soft_signals():
-    assert BlockDetector.is_blocked("", 403) is True
+    assert BlockDetector.is_blocked("", 403) is False
     assert BlockDetector.is_blocked("", None) is False
     assert BlockDetector.is_blocked("<html>cf-turnstile</html>", 520) is False
     assert BlockDetector.is_blocked("<html>cf-turnstile</html>", 200) is True

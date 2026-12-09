@@ -155,17 +155,37 @@ or metadata extraction.
 
 Common `error_type` values include:
 
-- `TIMEOUT`, `CONNECTION`, `SSL`, and `INVALID_URL` for request failures.
+- `TIMEOUT`, `DNS`, `CONNECTION`, `SSL`, and `INVALID_URL` for request failures.
 - `SECURITY` when Crawlsmith's transport policy blocks a request, redirect, or
   response. `security_block_reason` provides a machine-readable reason, such
   as `PRIVATE_NETWORK`, `PROXY_NOT_ALLOWED`, or `RESPONSE_TOO_LARGE`.
-- `BLOCKED` when the response classifier identifies a blocked or anti-bot
-  response (including HTTP 403 and 429). In this case `is_blocked` is true.
+- `BLOCKED` when the response classifier detects a CAPTCHA or anti-bot
+  challenge. Detection is heuristic. Ordinary HTTP 403 and 429 responses use
+  `HTTP_403` and `HTTP_429`, with `is_blocked` false unless their body also
+  matches the challenge detector.
   This classifies a received response; it is distinct from a `SECURITY` policy
   block.
 - `HTTP_4XX` and `HTTP_5XX` for other HTTP status failures, and `UNKNOWN` for
-  otherwise unclassified failures. The response classifier treats HTTP 403
-  and 429 as `BLOCKED`.
+  otherwise unclassified failures.
+
+`error_code` is a derived, stable identifier for a failed result. It uses
+`security_block_reason` for transport policy blocks, `BLOCKED` for detected
+challenges, the specific HTTP status where available (for example `HTTP_503`),
+or `error_type` for transport failures. It is `None` when `ok` is true. Every
+failed result has a non-empty `error_code`, including `UNKNOWN` when no better
+detail is available. `error` is human-readable only; applications should use
+`error_code`, `error_type`, `status`, and `security_block_reason` for logic.
+
+`ok` is true for any completed 2xx response. A 204 has no representation, and
+a 206 response is partial by definition; both return `ok=True` with `content`,
+`content_bytes`, and `markdown` set to `None`. Other successful 2xx responses
+return their complete body. `truncated` means a configured download or
+decompression limit stopped the response; it is not a general marker for all
+invalid or incomplete bodies. Failed results never expose `content_bytes` as a
+valid complete body.
+
+See [INGESTRA_ERROR_CONTRACT.md](INGESTRA_ERROR_CONTRACT.md) for the complete
+consumer contract, error table, examples, and known limitations.
 
 ## CLI
 
@@ -276,18 +296,19 @@ not silently change modes.
 | `metadata` | Extracted document, Open Graph, Twitter, and HTTP metadata when available. |
 | `error_type` | Normalized error category; `None` when no error was reported. |
 | `error` | Human-readable error summary; `None` when no error was reported. |
+| `error_code` | Derived stable specific code for a failed result; `None` on success. |
 | `via_proxy` | Whether this attempt used a proxy explicitly selected through `proxies`. Environment proxies are not reported here. |
 | `proxy_url` | Explicit proxy selected for the final attempt, if any. |
 | `content_length` | Byte length of the returned body after decompression. |
 | `markdown_length` | Character length of the returned Markdown text. |
-| `is_blocked` | Whether the response was classified as an anti-bot/access challenge. |
+| `is_blocked` | Whether the response body was heuristically classified as a challenge. |
 | `requested_url` | Original URL passed to the transport. |
 | `final_url` | URL of the final response, when available. |
 | `mime_type` | Content-Type value from the final response, when available. |
 | `bytes_received` | Transferred response-body bytes reported by the transport; not decompressed bytes or an aggregate across discovery. It remains at its default in synthesized SPA discovery results. |
 | `redirect_count` | Number of redirects followed by the transport, when available. |
 | `redirect_chain` | URLs visited by the transport, in order, when available. |
-| `truncated` | Whether a response exceeded a configured byte limit and was stopped. Such a response is not a successful partial fetch. |
+| `truncated` | Whether a configured byte limit stopped the response. Such a result is failed and has no valid `content_bytes`. |
 | `security_block_reason` | Machine-readable reason when a security policy blocked the operation; otherwise `None`. |
 | `elapsed_ms` | Elapsed transport time in milliseconds, when available. |
 

@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover - exercised only without dependency inst
 
 ERROR_TYPE_TIMEOUT = "TIMEOUT"
 ERROR_TYPE_CONNECTION = "CONNECTION"
+ERROR_TYPE_DNS = "DNS"
 ERROR_TYPE_SSL = "SSL"
 ERROR_TYPE_INVALID_URL = "INVALID_URL"
 ERROR_TYPE_BLOCKED = "BLOCKED"
@@ -104,9 +105,29 @@ class FetchResult:
     security_block_reason: str | None = None
     elapsed_ms: int | None = None
 
+    @property
+    def error_code(self) -> str | None:
+        """Stable specific code derived from existing structured fields."""
+        if self.ok:
+            return None
+        if self.security_block_reason:
+            return self.security_block_reason
+        if self.error_type == ERROR_TYPE_BLOCKED:
+            return ERROR_TYPE_BLOCKED
+        if self.status is not None and self.error_type == ERROR_TYPE_UNKNOWN:
+            return f"HTTP_{self.status}"
+        if self.error_type in {ERROR_TYPE_HTTP_403, ERROR_TYPE_HTTP_429}:
+            return self.error_type
+        if self.error_type == ERROR_TYPE_HTTP_4XX and self.status is not None:
+            return f"HTTP_{self.status}"
+        if self.error_type == ERROR_TYPE_HTTP_5XX and self.status is not None:
+            return f"HTTP_{self.status}"
+        return self.error_type or ERROR_TYPE_UNKNOWN
+
     def to_dict(self, *, include_content_bytes: bool = False) -> dict[str, Any]:
         """Return a JSON-friendly mapping; binary bodies are opt-in."""
         result = asdict(self)
+        result["error_code"] = self.error_code
         if not include_content_bytes:
             result.pop("content_bytes", None)
         return result
@@ -156,10 +177,7 @@ class BlockDetector:
     @classmethod
     def is_blocked(cls, response_text: str, status_code: Optional[int] = None) -> bool:
         if not response_text:
-            return status_code in (403, 429) if status_code else False
-
-        if status_code in (403, 429):
-            return True
+            return False
 
         if status_code in (520, 521, 522, 523, 524, 525, 526, 527):
             return False
@@ -205,7 +223,7 @@ class BlockDetector:
             cls.STRONG_PATTERNS + cls.JS_CHALLENGE_PATTERNS + cls.SUSPICIOUS_PATTERNS
         ):
             if pattern.search(response_text):
-                return pattern.pattern
+                return "A CAPTCHA or anti-bot challenge pattern was detected"
         return None
 
 
@@ -702,7 +720,7 @@ class _StealthRequest:
             return FetchResult(
                 ok=False,
                 status=None,
-                error_type=outcome.error_type or ERROR_TYPE_CONNECTION,
+                error_type=outcome.error_type or ERROR_TYPE_UNKNOWN,
                 error=outcome.error_message or "Secure request failed",
                 **common,
             )
@@ -739,13 +757,25 @@ class _StealthRequest:
                 status=outcome.status,
                 error_type=ERROR_TYPE_BLOCKED,
                 error=BlockDetector.get_block_reason(text)
-                or "Anti-bot challenge detected",
+                or "A CAPTCHA or anti-bot challenge was detected",
                 metadata=metadata,
                 is_blocked=True,
                 **common,
             )
 
-        if outcome.ok and outcome.status == 200:
+        if outcome.ok and outcome.status is not None and 200 <= outcome.status < 300:
+            # 204 has no representation; 206 is partial by definition and is
+            # not exposed as a complete document body.
+            if outcome.status == 204 or outcome.status == 206:
+                return FetchResult(
+                    ok=True,
+                    status=outcome.status,
+                    content=None,
+                    content_bytes=None,
+                    markdown=None,
+                    metadata=metadata,
+                    **{**common, "content_length": 0},
+                )
             markdown_text = _convert_html_to_markdown(text, base_url=url)
             return FetchResult(
                 ok=True,
@@ -761,11 +791,7 @@ class _StealthRequest:
         return FetchResult(
             ok=False,
             status=outcome.status,
-            error_type=(
-                _classify_status(outcome.status or 0)
-                if outcome.status
-                else ERROR_TYPE_UNKNOWN
-            ),
+            error_type=_classify_status(outcome.status or 0),
             error=f"HTTP {outcome.status}",
             metadata=metadata,
             **common,

@@ -23,7 +23,6 @@ SECURITY_BLOCK_LINK_LOCAL = "LINK_LOCAL"
 SECURITY_BLOCK_RESERVED = "RESERVED_ADDRESS"
 SECURITY_BLOCK_MULTICAST = "MULTICAST"
 SECURITY_BLOCK_UNSPECIFIED = "UNSPECIFIED_ADDRESS"
-SECURITY_BLOCK_DNS_FAILURE = "DNS_FAILURE"
 SECURITY_BLOCK_BLOCKED_REDIRECT = "BLOCKED_REDIRECT"
 SECURITY_BLOCK_TOO_MANY_REDIRECTS = "TOO_MANY_REDIRECTS"
 SECURITY_BLOCK_RESPONSE_TOO_LARGE = "RESPONSE_TOO_LARGE"
@@ -206,6 +205,8 @@ class _HopDecision:
     target: _Target
     pinned_addresses: tuple[str, ...] = ()
     block_reason: str | None = None
+    error_type: str | None = None
+    error_message: str | None = None
 
 
 @dataclass
@@ -304,9 +305,17 @@ class _SecureTransport:
         try:
             addresses = await self._resolver(target.host, target.port)
         except Exception:
-            return _HopDecision(target=target, block_reason=SECURITY_BLOCK_DNS_FAILURE)
+            return _HopDecision(
+                target=target,
+                error_type="DNS",
+                error_message="DNS resolution failed",
+            )
         if not addresses:
-            return _HopDecision(target=target, block_reason=SECURITY_BLOCK_DNS_FAILURE)
+            return _HopDecision(
+                target=target,
+                error_type="DNS",
+                error_message="DNS resolution returned no addresses",
+            )
 
         for address in addresses:
             reason = classify_ip_address(address)
@@ -398,6 +407,12 @@ class _SecureTransport:
                     redirect_chain=tuple(chain[:-1]) or tuple(chain),
                     redirect_count=max(len(chain) - 1, 0),
                 )
+            if decision.error_type is not None:
+                outcome.error_type = decision.error_type
+                outcome.error_message = decision.error_message
+                outcome.redirect_chain = tuple(chain)
+                outcome.redirect_count = len(chain) - 1
+                return self._finish(outcome, started)
 
             try:
                 hop = await self._perform_hop(
@@ -413,13 +428,28 @@ class _SecureTransport:
                 )
             except _SecurityViolation as exc:
                 return self._blocked(outcome, exc.reason, started)
-            except _InvalidContentEncoding:
+            except (_InvalidContentEncoding, _UnsupportedContentEncoding) as exc:
+                outcome.status = getattr(exc, "status", outcome.status)
+                outcome.headers = getattr(exc, "headers", outcome.headers)
+                outcome.mime_type = outcome.headers.get("content-type")
+                outcome.final_url = decision.target.url
+                outcome.redirect_chain = tuple(chain)
+                outcome.redirect_count = len(chain) - 1
                 return self._blocked(
-                    outcome, SECURITY_BLOCK_INVALID_CONTENT_ENCODING, started
+                    outcome,
+                    getattr(
+                        exc,
+                        "reason",
+                        SECURITY_BLOCK_INVALID_CONTENT_ENCODING,
+                    ),
+                    started,
                 )
             except _TooLarge as exc:
                 outcome.bytes_received = exc.bytes_received
                 outcome.truncated = True
+                outcome.status = exc.status
+                outcome.headers = exc.headers
+                outcome.mime_type = outcome.headers.get("content-type")
                 outcome.final_url = decision.target.url
                 outcome.redirect_chain = tuple(chain)
                 outcome.redirect_count = len(chain) - 1
@@ -433,6 +463,11 @@ class _SecureTransport:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                outcome.status = getattr(exc, "_crawlsmith_status", None)
+                outcome.headers = getattr(exc, "_crawlsmith_headers", {})
+                outcome.mime_type = outcome.headers.get("content-type")
+                if outcome.status is not None:
+                    outcome.final_url = decision.target.url
                 # Transport-level failure (connection, TLS, timeout). Not a
                 # security block; surfaced as a generic error to the caller.
                 outcome.redirect_chain = tuple(chain)
@@ -505,9 +540,9 @@ class _SecureTransport:
             curl_options[CurlOpt.RESOLVE] = [
                 _resolve_entry(target.host, target.port, pinned)
             ]
-        # Hard cap at the libcurl level: aborts early when Content-Length
-        # exceeds the limit or the transferred size does.
-        curl_options[CurlOpt.MAXFILESIZE] = max_bytes
+        # Size limits are enforced immediately from Content-Length and while
+        # consuming the stream below. Keeping this check here preserves the
+        # received status and headers on rejected bodies.
         if proxy:
             proxy_url = proxy if "://" in proxy else f"http://{proxy}"
             proxies = {"http": proxy_url, "https": proxy_url}
@@ -551,10 +586,10 @@ class _SecureTransport:
             content_length = hop.headers.get("content-length")
             if content_length and content_length.isdigit():
                 if int(content_length) > max_bytes:
-                    raise _TooLarge(bytes_received=0)
+                    raise _TooLarge(0, hop.status, hop.headers)
             encoding = hop.headers.get("content-encoding", "identity").lower().strip()
             if encoding not in {"", "identity", "gzip", "x-gzip", "deflate"}:
-                raise _UnsupportedContentEncoding(encoding)
+                raise _UnsupportedContentEncoding(encoding, hop.status, hop.headers)
 
             received = 0
             decoded_received = 0
@@ -575,25 +610,33 @@ class _SecureTransport:
                     raise _DeadlineExceeded()
                 received += len(chunk)
                 if received > max_bytes:
-                    raise _TooLarge(bytes_received=received - len(chunk))
+                    raise _TooLarge(received - len(chunk), hop.status, hop.headers)
                 if decoder:
-                    decoder, decoded_parts = _bounded_decompress(
-                        decoder,
-                        encoding,
-                        chunk,
-                        self.policy.max_decompressed_bytes - decoded_received,
-                    )
+                    try:
+                        decoder, decoded_parts = _bounded_decompress(
+                            decoder,
+                            encoding,
+                            chunk,
+                            self.policy.max_decompressed_bytes - decoded_received,
+                        )
+                    except _TooLarge as exc:
+                        raise _TooLarge(received, hop.status, hop.headers) from exc
+                    except _InvalidContentEncoding as exc:
+                        exc.status, exc.headers = hop.status, hop.headers
+                        raise
                 else:
                     decoded_parts = [chunk]
                 for decoded in decoded_parts:
                     decoded_received += len(decoded)
                     if decoded_received > self.policy.max_decompressed_bytes:
-                        raise _TooLarge(bytes_received=received)
+                        raise _TooLarge(received, hop.status, hop.headers)
                     chunks.append(decoded)
                 if time.monotonic() > deadline:
                     raise _DeadlineExceeded()
             if decoder and not decoder.eof:
-                raise _InvalidContentEncoding()
+                exc = _InvalidContentEncoding()
+                exc.status, exc.headers = hop.status, hop.headers
+                raise exc
             # Keep the decompressed byte chunks as the canonical body. The
             # consumer joins them once; successful results can share that bytes
             # object between internal processing and the public API.
@@ -604,8 +647,13 @@ class _SecureTransport:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            try:
+                exc._crawlsmith_status = hop.status
+                exc._crawlsmith_headers = hop.headers
+            except Exception:
+                pass
             if _is_curl_file_size_error(exc):
-                raise _TooLarge(bytes_received=0) from exc
+                raise _TooLarge(0, hop.status, hop.headers) from exc
             raise
         finally:
             try:
@@ -656,9 +704,16 @@ class _SecureTransport:
 
 
 class _TooLarge(Exception):
-    def __init__(self, bytes_received: int) -> None:
+    def __init__(
+        self,
+        bytes_received: int,
+        status: int | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__("response exceeds max_response_bytes")
         self.bytes_received = bytes_received
+        self.status = status
+        self.headers = headers or {}
 
 
 class _DeadlineExceeded(Exception):
@@ -666,7 +721,11 @@ class _DeadlineExceeded(Exception):
 
 
 class _UnsupportedContentEncoding(Exception):
-    pass
+    def __init__(self, encoding: str, status: int, headers: dict[str, str]) -> None:
+        super().__init__(encoding)
+        self.reason = SECURITY_BLOCK_UNSUPPORTED_CONTENT_ENCODING
+        self.status = status
+        self.headers = headers
 
 
 class _InvalidContentEncoding(Exception):
@@ -728,6 +787,15 @@ def _classify_transport_exception(exc: BaseException) -> tuple[str, str]:
         pass
     if code == 28 or "timed out" in str(exc).lower() or "timeout" in str(exc).lower():
         return "TIMEOUT", "Request timed out"
+    if code == 3:
+        return "INVALID_URL", "Invalid URL"
+    # libcurl: couldn't resolve host / proxy. Do not infer NXDOMAIN here;
+    # curl's result does not reliably distinguish absent names from transient
+    # resolver failures.
+    if code in {5, 6}:
+        return "DNS", "DNS resolution failed"
+    if code in {35, 51, 58, 60, 64, 66, 77, 80, 82, 83, 90, 91}:
+        return "SSL", "TLS/SSL error"
     return _classify_exception(exc)
 
 
@@ -789,7 +857,7 @@ def _require_curl_capabilities() -> None:
     missing = []
     if not hasattr(AsyncSession, "stream") and not hasattr(AsyncSession, "request"):
         missing.append("async request API")
-    for option in ("RESOLVE", "MAXFILESIZE", "PROXY"):
+    for option in ("RESOLVE", "PROXY"):
         if not hasattr(CurlOpt, option):
             missing.append(f"CURLOPT_{option} support")
     if missing:
