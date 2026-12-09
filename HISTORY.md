@@ -1,7 +1,7 @@
 # History
 
 
-## 0.5.0 (unreleased)
+## 0.5.0 (2026-12-09, unreleased)
 
 * Expose complete decompressed response bodies as `FetchResult.content_bytes`;
   keep binary payloads out of `repr` and default dictionary serialization
