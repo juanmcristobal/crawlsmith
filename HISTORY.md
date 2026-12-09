@@ -1,6 +1,17 @@
 # History
 
 
+## 0.5.1 (2026-12-09)
+
+* Add derived `FetchResult.error_code` and include it in `to_dict()`
+* Distinguish DNS resolution failures from SSRF policy blocks
+* Classify ordinary HTTP 403/429 separately from heuristically detected
+  challenges; keep `BLOCKED` for detected challenges
+* Preserve HTTP status on body processing errors and define consistent 2xx
+  semantics, including no exposed body for 204 and partial 206 responses
+* Document the consumer contract in `INGESTRA_ERROR_CONTRACT.md`
+
+
 ## 0.5.0 (2026-12-09)
 
 * Expose complete decompressed response bodies as `FetchResult.content_bytes`;

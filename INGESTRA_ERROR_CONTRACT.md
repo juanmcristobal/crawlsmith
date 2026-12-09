@@ -1,4 +1,4 @@
-# CrawlSmith 0.4.0: contrato de errores para Ingestra
+# CrawlSmith 0.5.1: contrato de errores para Ingestra
 
 Este documento define el contrato de `FetchResult` para una aplicación
 consumidora. CrawlSmith devuelve fallos de fetch como resultados; no es
@@ -149,7 +149,7 @@ política de reintentos, idempotencia y límites de intentos pertenece a la
 aplicación consumidora. Los reintentos existentes de proxies siguen siendo
 internos cuando el consumidor configura varios proxies.
 
-## Cambios respecto a 0.3.0
+## Cambios de 0.5.1 respecto a 0.5.0
 
 - `error_code` ofrece un código derivado estable; `DNS` separa errores de
   resolución de rechazos SSRF.
@@ -158,8 +158,9 @@ internos cuando el consumidor configura varios proxies.
 - `ok` cubre respuestas completas 2xx. Los estados 204/206 no ofrecen cuerpo
   de documento. Los errores posteriores a encabezados conservan `status`.
 - `truncated` identifica solo la detención por límites de bytes.
-- La versión 0.4.0 también incluye la política secure-by-default, límites
-  incrementales configurables y `content_bytes` descritos en el README.
+- Se conserva la API de 0.5.0: `content_bytes`, límites de descarga y
+  descompresión configurables, límite de redirecciones y transporte seguro por
+  defecto.
 
 ## Limitaciones conocidas
 

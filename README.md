@@ -184,6 +184,9 @@ decompression limit stopped the response; it is not a general marker for all
 invalid or incomplete bodies. Failed results never expose `content_bytes` as a
 valid complete body.
 
+See [INGESTRA_ERROR_CONTRACT.md](INGESTRA_ERROR_CONTRACT.md) for the complete
+consumer contract, error table, examples, and known limitations.
+
 ## CLI
 
 Fetch a page; the command prints the result as JSON:
